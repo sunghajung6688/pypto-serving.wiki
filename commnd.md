@@ -9,17 +9,3 @@ cd /data/huangzhuo/pypto/runtime
   pip install --no-build-isolation \
     --config-settings=cmake.define.SIMPLER_PTO_ISA_COMMIT="f5d1883ad855df5838be9e89ca9fe4b225ef8bc2" \
     -e .
-
-
-ASCEND_RT_VISIBLE_DEVICES=15 python examples/model/qwen3_14b/npu_generate.py --model-dir /home/h00887392/Qwen3-14B/ --prompt 'Huawei is' --platform a2a3 --max-seq-len 512 --max-new-tokens 50 --device 15
-2026-07-02 12:37:17.734 I | [perf_hint] 27 hints across 25 sites; see build_output/_jit_qwen3_prefill_host_20260702_123717/report/perf_hints.log
-2026-07-02 12:37:20.063 I | [perf_hint] 18 hints across 18 sites; see build_output/_jit_qwen3_decode_host_20260702_123718/report/perf_hints.log
-config_path : /home/h00887392/pypto-serving/build_output/_jit_qwen3_prefill_host_20260702_123717/next_levels/prefill_fwd/kernel_config.py
-config_path : /home/h00887392/pypto-serving/build_output/_jit_qwen3_decode_host_20260702_123718/next_levels/decode_fwd/kernel_config.py
-[2026-07-02 12:38:22.589850][T0xffff98ef6020][ERROR] attach_current_thread: [device_runner_base.cpp:285] rtSetDevice(15) failed: 107001
-Traceback (most recent call last):
-  File "/home/h00887392/pypto/runtime/python/simpler/worker.py", line 1170, in _chip_process_loop
-    cw.init(device_id, bins, log_level=log_level, log_info_v=log_info_v)
-  File "/home/h00887392/pypto/runtime/python/simpler/task_interface.py", line 1007, in init
-    self._impl.init(
-RuntimeError: simpler_init failed with code 107001
