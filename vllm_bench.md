@@ -21,3 +21,31 @@
 | 2048 | 512 | 64 | 69.67 | 1553.4 | 63.7 | 387.8 |
 
 > 高并发 × 长上下文(1024/512@64、2048/512@32·64)的 TPOT 均值远高于中位(如 2048/512@64 均值 1553 ms vs 中位 603 ms),系尾部 decode 停顿拉高;常态延迟看中位更准。
+
+
+dp1
+256 256 1
+============ Serving Benchmark Result ============
+Successful requests:                     1
+Failed requests:                         0
+Benchmark duration (s):                  20.38
+Total input tokens:                      256
+Total generated tokens:                  256
+Request throughput (req/s):              0.05
+Output token throughput (tok/s):         12.56
+Peak output token throughput (tok/s):    14.00
+Peak concurrent requests:                1.00
+Total token throughput (tok/s):          25.12
+---------------Time to First Token----------------
+Mean TTFT (ms):                          925.63
+Median TTFT (ms):                        925.63
+P99 TTFT (ms):                           925.63
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          76.30
+Median TPOT (ms):                        76.30
+P99 TPOT (ms):                           76.30
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           76.30
+Median ITL (ms):                         73.52
+P99 ITL (ms):                            119.00
+==================================================
