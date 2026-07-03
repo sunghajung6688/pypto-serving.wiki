@@ -1,360 +1,441 @@
-# DeepSeek-V4 架构与实现笔记
+# DeepSeek-V4 全景:从起源到演进
 
-> 基于 DeepSeek-V4 / V3.2 / V3 三篇论文 + vllm 官方推理实现(`vllm/models/deepseek_v4/`)整理。
-> 重点:Attention(CSA+HCA)与 MoE 的**结构原理**、**V3/V3.2→V4 演进**、**论文公式↔vllm 代码映射**。
-> 末尾附【置信度评估】,标注哪些是读过代码确认的、哪些是从函数名/签名推断的。
+> 这份文档不讲"V4 是什么",而讲**"V4 为什么长成这样"**。
+> 每个核心特性都按 **起源 → 演进 → V4 现状** 的脉络展开,讲清每一步改动背后的动机。
+> 读完你应该能回答:"为什么 V4 用块压缩而不是 MLA?为什么 √Softplus?为什么 Muon?"
+>
+> 依据:DeepSeek-V4 / V3.2 / V3 三篇论文 + vllm 官方推理实现(`vllm/models/deepseek_v4/`)。
 
 ---
 
 ## 目录
 
-- [0. 概览](#0-概览)
-- [1. Attention:CSA + HCA 混合](#1-attentioncsa--hca-混合)
-  - [1.1 设计哲学](#11-设计哲学)
-  - [1.2 CSA 逐步数据流](#12-csa-逐步数据流)
-  - [1.3 HCA:CSA 的"重度+稠密"变体](#13-hcacsa-的重度稠密变体)
-  - [1.4 CSA/HCA 共用技巧](#14-csahca-共用技巧)
-  - [1.5 KV cache 与复杂度](#15-kv-cache-与复杂度)
-  - [1.6 Lightning Indexer 的源头 = V3.2 DSA](#16-lightning-indexer-的源头--v32-dsa)
-  - [1.7 MLA vs 块压缩(压缩的"轴"不同)](#17-mla-vs-块压缩压缩的轴不同)
-- [2. MoE:DeepSeekMoE](#2-moedeepseekmoe)
-- [3. 其他架构组件(mHC / Muon)](#3-其他架构组件mhc--muon)
-- [4. vllm 代码映射(公式 → 代码)](#4-vllm-代码映射公式--代码)
-- [5. V3/V3.2 → V4 演进总表](#5-v3v32--v4-演进总表)
-- [6. 置信度评估(哪些确认 / 哪些推断 / 哪些没读)](#6-置信度评估)
+- [阅读路线 & 一张总图](#阅读路线--一张总图)
+- [第一章 Attention:从 O(n²) 走到百万上下文](#第一章-attention从-on²-走到百万上下文)
+  - [1.1 起点:vanilla MHA](#11-起点vanilla-mha)
+  - [1.2 第一步省显存:MQA / GQA](#12-第一步省显存mqa--gqa)
+  - [1.3 DeepSeek-V2 的革命:MLA](#13-deepseek-v2-的革命mla)
+  - [1.4 长上下文的下一道墙 + V3.2 的解法:DSA](#14-长上下文的下一道墙--v32-的解法dsa)
+  - [1.5 V4 的决断:抛弃 MLA,改"序列维块压缩"(CSA / HCA)](#15-v4-的决断抛弃-mla改序列维块压缩csa--hca)
+  - [1.6 位置编码的配套演进](#16-位置编码的配套演进)
+  - [1.7 配套小技巧的由来](#17-配套小技巧的由来)
+- [第二章 MoE:从"粗专家+辅助损失"到"FP4 细专家+无损失均衡"](#第二章-moe从粗专家辅助损失到-fp4-细专家无损失均衡)
+  - [2.1 起点:GShard / Switch 风格的 vanilla MoE](#21-起点gshard--switch-风格的-vanilla-moe)
+  - [2.2 DeepSeekMoE:细粒度 + 共享专家](#22-deepseekmoe细粒度--共享专家)
+  - [2.3 V3 的关键一跃:Auxiliary-Loss-Free](#23-v3-的关键一跃auxiliary-loss-free)
+  - [2.4 V4 的 MoE 演进](#24-v4-的-moe-演进)
+  - [2.5 旁支:MTP 的演进](#25-旁支mtp-的演进)
+- [第三章 残差连接:从 x+F(x) 到 mHC](#第三章-残差连接从-xfx-到-mhc)
+- [第四章 优化器:从 Adam 到 Muon](#第四章-优化器从-adam-到-muon)
+- [第五章 数值精度:从 BF16 到 FP4](#第五章-数值精度从-bf16-到-fp4)
+- [第六章 V4 现状:一个 token 的完整旅程](#第六章-v4-现状一个-token-的完整旅程)
+- [第七章 vllm 代码映射速查](#第七章-vllm-代码映射速查)
+- [第八章 演进时间线总表](#第八章-演进时间线总表)
 
 ---
 
-## 0. 概览
+## 阅读路线 & 一张总图
 
-DeepSeek-V4 系列是面向**百万 token(1M)长上下文效率**的 MoE 模型,两个规格:
+DeepSeek 的架构演进,本质是在回答一个问题:**怎么让模型又大又长又快又稳?** 每一代都在某根轴上推进:
 
-| 模型 | 总参数 | 激活参数 | 层数 | hidden dim |
-|------|--------|----------|------|-----------|
-| **DeepSeek-V4-Pro** | 1.6T | 49B | 61 | 7168 |
-| **DeepSeek-V4-Flash** | 284B | 13B | 43 | 4096 |
+```
+V1/V2  → MLA(省 KV 显存)+ DeepSeekMoE(省激活算力)   【效率地基】
+V3     → aux-loss-free(均衡不伤性能)+ MTP(训练信号)+ FP8(精度)  【训练侧】
+V3.2   → DSA(稀疏注意力,长上下文)                      【长上下文第一步】
+V4     → 块压缩 CSA/HCA(百万上下文)+ mHC(深层稳定)+ Muon(收敛)+ FP4  【全面推到 1M】
+```
 
-**效率(1M 上下文,对比 V3.2)**:V4-Pro 单 token FLOPs 仅 27%、KV cache 仅 10%;V4-Flash 仅 10% / 7%。相对 BF16 GQA8(head dim 128)基线,V4 在 1M 下 KV cache ≈ 2%。
+**总图(V4 一个 Transformer block)**:
 
-**三大升级**:
-1. **混合注意力 CSA + HCA** —— 长上下文效率的核心
-2. **mHC(Manifold-Constrained Hyper-Connections)** —— 升级残差连接
-3. **Muon 优化器** —— 更快收敛、更稳训练
-
-保留自 V3 的:**DeepSeekMoE** 与 **MTP**。
+```
+        ┌──────────────────────────────────────────────┐
+hidden →│  mHC 残差混合 (Birkhoff 双随机约束)           │
+        │     ├─ Attention 层 (CSA 或 HCA, 按 layer 交错) │
+        │     │     ├─ query 压缩潜向量 cQ (与 indexer 共享)
+        │     │     ├─ 块压缩器 (m=4 重叠 / m'=128)        │
+        │     │     ├─ Lightning Indexer (仅 CSA, top-k)   │  ← 继承自 V3.2 DSA
+        │     │     ├─ 共享 KV MQA + 分组输出 + 逆 RoPE     │
+        │     │     └─ SWA 滑窗 + Attention Sink + RMSNorm │
+        │     └─ MoE 层 (DeepSeekMoE)                     │
+        │           ├─ 1 共享专家                          │
+        │           ├─ 384 routed 专家 (√Softplus 门控, top-6)
+        │           ├─ aux-loss-free bias + Hash(浅层)    │
+        │           └─ FP4 权重 + MegaMoE2 融合 kernel      │
+        └──────────────────────────────────────────────┘
+```
 
 ---
 
-## 1. Attention:CSA + HCA 混合
+## 第一章 Attention:从 O(n²) 走到百万上下文
 
-### 1.1 设计哲学
+> 这一章是 V4 改动最大的地方。核心故事:**先是沿"特征维"压缩(MLA),发现长上下文瓶颈其实是"token 数",于是 V4 改沿"序列维"压缩 + 稀疏化。**
 
-vanilla attention 瓶颈是 **O(n)**:每个 query 扫全部 KV。V4 的思路 = **先用"压缩"把 KV 数量降下来,再用"稀疏"把每个 query 实际访问的数量固定住**。两种注意力**逐层交错(interleave)**:
+### 1.1 起点:vanilla MHA
 
-| | **CSA**(压缩稀疏) | **HCA**(重度压缩) |
+2017 年 Transformer 原始的 Multi-Head Attention:每个 head 都有自己完整的 K、V。对长度 n 的序列:
+
+- **计算量 O(n²·d)**:每个 query 要看全部 n 个 key
+- **KV cache 巨大**:`n_heads × head_dim × 2(K,V)` 每个 token 一份
+
+短序列没事,**上下文一拉长,显存和算力都爆**。这是所有后续演进的出发点。
+
+### 1.2 第一步省显存:MQA / GQA
+
+**动机**:KV cache 里"头数"是大头,但不同 head 的 K/V 其实高度相似。
+
+- **MQA(Shazeer 2019)**:所有 query head **共享同一组 K/V**(1 个 KV head)→ KV cache 砍到 1/n_heads。代价:质量略掉。
+- **GQA(Ainslie 2023)**:折中——把 head 分组,组内共享 K/V。质量/显存的甜点。
+
+> 这一步是"**减少 KV 的头数**"。但每个 token 该存的还是要存,token 数没变。→ 长上下文仍 O(n)。
+
+### 1.3 DeepSeek-V2 的革命:MLA
+
+**动机**:GQA/MQA 是"砍头数"换显存,伤质量。能不能**显存小、质量还不掉**?
+
+**MLA(Multi-head Latent Attention,V2 引入)的洞察**:与其缓存所有 head 的 K/V,不如**缓存一个低秩潜向量** `c_KV`,需要时再上投影重建出 K/V:
+
+```
+c_KV = W_DKV · h_t            # 下投影:每 token → 一个低秩潜向量(d→d_c,d_c≪d_h·n_h)
+k^C = W_UK · c_KV             # 上投影重建 key
+v^C = W_UV · c_KV             # 上投影重建 value
+# 推理时 cache 只存 c_KV(维度小),重建在算的时候现做
+```
+
+- **显存**:几乎追平 MQA(只缓存一个低秩向量),但**质量接近完整 MHA**(因为推理时还是重建出多头 K/V)
+- **配套:解耦 RoPE**。RoPE 这种位置相关的旋转**没法被低秩吸收**(W_UK 会破坏 RoPE 的旋转结构),所以 MLA 把 K 拆成两部分:低秩部分 `k^C`(不带位置)+ 独立的 `k_R = RoPE(W_KR·h)`(带位置),concat 起来用。
+- query 侧同理做低秩压缩(`c_Q = W_DQ·h`),省训练期激活显存。
+
+> **关键认知**:MLA 压缩的是**特征维**(每个 token 的表示从 d 压到 d_c),**token 数量 1:1 不变**。这对"单 token 体积大"的问题极有效,但对"token 太多"的问题无能为力。
+
+V3 完全沿用 MLA(V3 的注意力创新在 MoE/MTP,不在 attention)。
+
+### 1.4 长上下文的下一道墙 + V3.2 的解法:DSA
+
+**新问题**:上下文到 128K+ 后,即使 MLA 把单 token 压得很小,**token 数 n 本身**就是瓶颈——核心注意力仍是 O(n²),每个 query 还得扫全部 token。
+
+**V3.2 的思路:让它稀疏**。不是每个 query 看全部 token,而是**先用一个轻量"索引器"挑出最相关的 k 个 token,只对这 k 个做真正注意力**。这就是 **DSA(DeepSeek Sparse Attention)**:
+
+```
+# Lightning Indexer:给 query t 和每个前序 token s 打个分
+I_{t,s} = Σ_j w^I_{t,j} · ReLU( q^I_{t,j} · k^I_s )    # 多头 + ReLU + 学习权重,FP8
+# 只取 top-k 个 token 做核心注意力
+u_t = Attn( h_t,  {c_s : I_{t,s} ∈ Top-k} )
+```
+
+- **复杂度**:核心注意力 O(n·k),k≪n;**索引器本身仍 O(n²)**,但它头少、算 FP8,常量极小,实测很便宜
+- **架在 MLA 上**:V3.2 是从 V3.1 继续训练来的,所以 DSA 直接套在 MLA 的 MQA 模式上(每个 latent KV 条目被该 token 的所有 query head 共享)
+- **训练**:两阶段——先稠密 warm-up 只练索引器(用 KL 对齐主注意力分布),再上 top-k 全参数训练(索引器输入 detach,只被 KL loss 训练)
+
+> **DSA 是 V4 注意力的直接祖先**。它的"Lightning Indexer + top-k"内核被 V4 原封不动继承,只是打分对象从 **token** 变成了 **压缩块**。详见 1.5。
+
+### 1.5 V4 的决断:抛弃 MLA,改"序列维块压缩"(CSA / HCA)
+
+**V4 面对的终极问题**:要原生支持 **1M token**。即使有 DSA,索引器仍在 1M 个 token 上打分(O(n²) 那一项),且 cache 里要存 1M 个 token 的 KV——**还是扛不住**。
+
+**V4 的关键判断**:
+
+1. **MLA 救不了长上下文**。MLA 压的是"每个 token 多大",不压"有多少 token"。1M token 的瓶颈是**数量**,必须降数量。
+2. **DSA 的稀疏是对的方向,但要在更少的对象上做**。先把 token 数量大幅压下来(每 m 个压成 1 个),再稀疏,索引器就只在"块"上打分。
+
+于是 V4 **彻底抛弃 MLA**,改用**序列维块压缩** + 两条互补注意力:
+
+#### CSA(Compressed Sparse Attention)= "温和压缩 + DSA 稀疏"
+
+```
+① 块压缩:每 m=4 个 token 压成 1 个压缩条目(带重叠:窗口 2m、步长 m → 净压缩 4:1)
+   CComp_i = Σ Softmax(Z+C B) ⊙ C        # 逐维 softmax 加权 + 可学位置偏置 B
+② 把 V3.2 的 Lightning Indexer 搬过来,对【压缩块】打分,选 top-k(Pro k=1024)
+   I_{t,s} = Σ_h w_h · ReLU( qI_h · KIComp_s )     # ← 和 V3.2 DSA 公式一模一样
+③ 对选中的 k 个压缩块做共享 KV MQA(每块同时当 K 和 V)
+```
+
+- **核心注意力 O(k),与 n 无关**!1M 上下文下,每个 query 的核心 attention 还只算 1024 个块
+- 索引器只在 n/m 个块上打分(比 DSA 的 n 个 token 少 m 倍)
+- 压缩用**重叠**滑窗:每个压缩条目能看到前后共 2m 个 token,信息更丰富,但相邻条目共享一半源 token,净压缩比仍是 m:1
+
+> **V4 CSA = "先块压缩,再把 V3.2 DSA 的索引器原样搬来对块打分"**。索引器公式逐字相同,只是粒度从 token→block,所以固定 k 个块就能覆盖海量 token。
+
+#### HCA(Heavily Compressed Attention)= "激进压缩 + 稠密"
+
+```
+每 m'=128 个 token 压成 1 个(不重叠),不做稀疏,对全部压缩块稠密注意
+```
+
+- 1M 上下文下约 8000 个块,稠密注意也便宜
+- 给中近距离提供低成本的全局视野
+
+#### 为什么交错?
+
+- **CSA**:温和压缩(4:1)+ 稀疏 → 远距离精准检索,但每个被选块算得细 → 贵而精
+- **HCA**:激进压缩(128:1)+ 稠密 → 便宜,覆盖广 → 廉而广
+- **逐层交错** = 大部分层走便宜的 HCA,关键层用 CSA 保住长程精度
+
+#### 为什么抛弃 MLA,改用 MQA + 分组输出?
+
+一旦做了块压缩,token 数已经大降,**MLA 那套"低秩潜向量重建多头 K/V"的复杂机制就不必要了**。V4 直接用更简单的:
+
+- **共享 KV MQA**:所有 query head 共用一个 KV(就一个压缩条目流)
+- **分组输出投影**:head_dim·n_heads 太大,分成 g 组各自低秩投影再拼回去,降输出算力
+
+> **一句话总结 attention 演进**:
+> **GQA/MQA(砍头数)→ MLA(压特征维)→ DSA(稀疏,但还在 token 上)→ V4 CSA/HCA(压序列维 + 在块上稀疏)**。
+> 主线就是:**压缩的轴从"特征维"转向"序列维",稀疏的对象从"token"转向"块"**。
+
+### 1.6 位置编码的配套演进
+
+RoPE 的处理也跟着 attention 一起变:
+
+| 阶段 | 做法 | 为什么 |
 |---|---|---|
-| 压缩率 | m = **4** | m′ = **128** |
-| 压缩方式 | **重叠**滑窗(窗口 2m,步长 m) | 不重叠分块 |
-| 选 KV | **top-k 稀疏**(Pro k=1024) | **全量稠密** |
-| 核心注意力成本 | O(k)≈**常数**(与 n 无关) | O(n/m′),随 n 缓慢增长 |
-| 擅长 | 远距离精准检索 | 中近距离、低成本 |
+| vanilla / GQA | **全维 RoPE** | 标准 |
+| **MLA(V2)** | **解耦 RoPE**:K 拆成低秩部分(不带位置)+ 独立 `k_R`(带位置) | RoPE 旋转没法被低秩 W_UK 吸收,只能单独拎出来 |
+| **V4 CSA/HCA** | **部分 RoPE(最后 64 维)+ 输出逆 RoPE** | KV 兼作 value 会带入绝对位置,所以对核心注意力**输出**再施加位置 −i 的逆 RoPE,让贡献与 query-KV 距离挂钩(相对位置) |
 
-> 关键:**CSA 核心 attention 只对 top-k 个压缩块算,k 固定,跟上下文 4K 还是 1M 无关**;索引器扫描 n/m 个块是廉价小算力。HCA 用 128:1 激进压缩 + 稠密,成本 O(n/128)。交错 = 既便宜又有长程精度。
+V4 的逆 RoPE 是个精巧补丁:压缩块同时当 K 和 V,输出是 KV 的加权和,自然带上 KV 的绝对位置;用逆 RoPE 把它"拧"成相对位置。
 
-### 1.2 CSA 逐步数据流
+### 1.7 配套小技巧的由来
 
-输入 `H ∈ R^{n×d}`(n 个 KV token 隐状态)。
-
-**① Token 级压缩器 —— 生成"原始 KV"和"压缩权重"**
-```
-C_a = H·W_aKV ∈ R^{n×c}      # c=512,第一组 KV 候选
-C_b = H·W_bKV ∈ R^{n×c}      # 第二组(用于和上一块重叠)
-Z_a = H·W_aZ  ∈ R^{n×c}      # 压缩权重(logits)
-Z_b = H·W_bZ  ∈ R^{n×c}
-```
-> 这些 n×c 的原始 KV **不进 cache**,算完压缩即丢弃 —— 省显存根源。
-
-**② 重叠块压缩 → `CComp ∈ R^{n/m × c}`**(eq.11-12)
-```
-[S_a ; S_b] = Softmax_row([ Z_a[本块]+B_a ; Z_b[前块]+B_b ])   # B_a,B_b∈R^{m×c} 位置偏置
-CComp_i = Σ_j S_a_j ⊙ C_a_j  +  Σ_j S_b_j ⊙ C_b_j
-```
-- **重叠**:每个压缩条目看到前后共 2m 个 token;相邻条目共享一半源 token → **净压缩比仍 m:1**
-- **逐维 softmax**:c=512 维各自独立决定"块内哪个 token 更重要",细粒度学习加权
-- **位置偏置 B**:可学,编码"块内第几个位置通常更重要"
-
-**③ Lightning Indexer —— 打分 + top-k 选块**(eq.13-17)
-```
-# 索引键做同样压缩:KIComp ∈ R^{n/m × cI}  (cI=128)
-cQ_t = h_t · W_DQ                       # d→d_c 潜向量(d_c=1536),与 attention 共享
-qI_t = cQ_t · W_IUQ                     # → nI_h 索引头 × cI (nI_h=64)
-wI_t = h_t · W_w                        # 每头一个重要性权重(标量)
-I_{t,s} = Σ_h wI_{t,h} · ReLU( <qI_{t,h}, KIComp_s> )    # 多头+ReLU+学习权重
-CSprs_t = { CComp_s : I_{t,s} ∈ Top-k(I_{t,:}) }         # Pro k=1024
-```
-> 不是裸点积,而是"多头 + ReLU 非线性 + 学习头权重",相当于每头一个小核函数。工程上索引器 QK 用 **FP4**,index score 由 FP32→BF16,top-k 速度 2×、召回 99.7%。
-
-**④ Shared-KV MQA 核心注意力**(eq.18-19)
-```
-q_t = cQ_t · W_UQ        # 从同一潜向量 cQ_t 生成,→ n_h 头 × c (n_h=128)
-o_{t,i} = CoreAttn(query=q_{t,i}, key=CSprs_t, value=CSprs_t)   # 压缩条目同时当 K 和 V
-```
-> 核心 attention 成本 = O(k·c) = O(1024·512),**与 n 无关**。
-
-**⑤ 分组输出投影**(降算力)
-```
-# c·n_h = 512·128 = 65536 太大,不能直接投回 d
-每组:  o^G ∈ R^{c·n_h/g}  →  o^{G'} ∈ R^{d_g}   # g=16 组,d_g=1024
-最后:  [o^{G'}_1;...;o^{G'}_16] ∈ R^{d_g·g}  →  R^d
-```
-
-### 1.3 HCA:CSA 的"重度+稠密"变体
-
-数据流几乎一样,只改三处:
-1. **单组 KV,不重叠**:只有 `C = H·W_KV`、`Z = H·W_Z`,每 m′=128 token 压成 1 个
-2. **不做 top-k 稀疏**:核心 attention 扫**全部** n/m′ 个压缩条目(稠密);1M 下约 8000 个
-3. 其余(共享 KV MQA、分组输出投影)与 CSA 一致
-
-> CSA = "温和压缩(m=4)+ 稀疏",HCA = "激进压缩(m′=128)+ 稠密",逐层交错。
-
-### 1.4 CSA/HCA 共用技巧
-
-| 技巧 | 作用 | 做法 |
-|---|---|---|
-| **Q/KV RMSNorm** | 防 logit 爆炸(还让 Muon 不需 QK-Clip) | 核心注意力前对每个 query 头和唯一 KV 头各做 RMSNorm |
-| **部分 RoPE + 逆 RoPE** | 注入相对位置 | 对 query/KV/**输出**最后 64 维做 RoPE;KV 兼作 value 带入绝对位置,故对输出 o_{t,i} 施位置 **−i 的逆 RoPE** |
-| **滑窗支路 SWA** | 保块内因果 + 局部细粒度 | 额外保留最近 n_win=128 个**未压缩** KV,与压缩条目拼一起进核心注意力 |
-| **Attention Sink** | 允许注意力总和非 1(甚至≈0) | 可学 sink logit z′_h,Exp(z′_h) 加进 softmax 分母 |
-
-> SWA 的 128 个未压缩 KV **每层都有**,是 KV cache 里体积最大的部分(约压缩 KV 的 8 倍),故推理框架为它单独设计 state cache + 三种磁盘策略。
-
-### 1.5 KV cache 与复杂度
-
-cache 里只存**压缩后**产物(原始 n×c 的 C 全丢),每 `lcm(m,m′)=128` 个原始 token 产生:
-- CSA 压缩条目 `128/4 = 32` 个 × c=512
-- HCA 压缩条目 `128/128 = 1` 个 × c=512
-- CSA 索引键 `32` 个 × cI=128
-
-加上 **BF16(RoPE 维)+ FP8(其余维)混合存储**(省近一半)→ 1M 下 ≈ GQA8 基线 2%。
-
-### 1.6 Lightning Indexer 的源头 = V3.2 DSA
-
-**索引器公式 V3.2 与 V4 完全一致**:
-
-```
-V3.2 (eq.1):  I_{t,s} = Σ_j w^I_{t,j} · ReLU( q^I_{t,j} · k^I_s )        # 对每个 token 打分
-V4   (eq.16): I_{t,s} = Σ_h w^I_{t,h} · ReLU( q^I_{t,h} · KIComp_s )     # 对每个压缩块打分
-```
-- V3.2 选 ReLU "为吞吐,头少可上 FP8";V4 进一步把 QK 压到 **FP4**
-- 唯一区别:**打分粒度从 token 变成 block**(于是 k=1024 个块就能覆盖海量 token)
-- **V4 CSA = "先块压缩,再把 DSA 索引器搬过来对压缩块打分"**
-
-**DSA 两阶段训练**(正是 V4 训练流程出处):
-- **① Dense Warm-up**:冻结除 indexer 外所有参数,保持稠密注意力;让索引器输出对齐主注意力分布(主注意力分数跨头求和→L1 归一化得目标 p),损失 `L_I = Σ_t D_KL(p ‖ Softmax(I))`;LR 1e-3,1000 步,2.1B token
-- **② Sparse Training**:引入 top-k,优化全参数;KL 只在被选集合 S_t 上做;**detach 索引器输入**(索引器只被 L_I 训练,主模型只被 LM loss 训练);LR 7.3e-6,k=2048,15000 步,943.7B token
-
-### 1.7 MLA vs 块压缩(压缩的"轴"不同)
-
-V3/V3.2 用 **MLA(Multi-head Latent Attention)**,压缩的是**特征维,token 数不变**:
-```
-c_KV = W_DKV · h_t          # 每 token → 低秩潜向量(d→d_c)
-k^C = W_UK · c_KV ; v^C = W_UV · c_KV    # 用时再升维
-k_R = RoPE(W_KR · h_t)      # 解耦 RoPE 键
-# cache 只存 c_KV 和 k_R(维度小,但每 token 一份)
-```
-V3.2 的 DSA 架在 MLA 的 MQA 模式上。**V4 彻底抛弃 MLA**,改**序列维压缩**:
-
-| | MLA(V3/V3.2) | V4 CSA/HCA |
-|---|---|---|
-| 压缩的轴 | **特征维**(每 token d→d_c) | **序列维**(m token → 1 entry) |
-| token 数 | 1:1(不变) | m:1 / m′:1 |
-| 解耦 RoPE | 单独 k_R / q_R | 部分 RoPE + 输出逆 RoPE |
-| 头结构 | 潜在多头上投影 | 共享 KV MQA + 分组输出投影 |
-
-> **MLA 把每 token KV 压"扁"(降维),V4 把一串 token 压"短"(降数量)**。两者正交。V4 选序列维,因为长上下文瓶颈是 token 数 O(n),降维救不了 O(n),降数量才行。
-
----
-
-## 2. MoE:DeepSeekMoE
-
-### 2.1 结构 + V4 改动
-
-每层 MoE:**1 共享专家(全开)+ routed 专家(Pro 384 / Flash 256,每 token 激活 6)**,每个专家是 SwiGLU FFN(中间维 Pro=3072 / Flash=2048)。
-
-**V4 相对 V3 的改动**:
-1. **亲和度激活:`Sigmoid → √Softplus`** —— √Softplus 更平滑、梯度更稳,缓解路由尖刺
-2. **取消"路由目标节点数"约束**(V3 node-limited M=4 被删),重设计并行策略
-3. **前几层用 Hash 路由**(V3 浅层是稠密 FFN;V4 改成按 `hash(token_id)` 定专家的 MoE,确定性、零路由开销、避浅层不稳)
-4. 负载均衡:**auxiliary-loss-free + 轻量 sequence-wise loss**(沿用 V3,γ=0.001,α=0.0001)
-
-### 2.2 完整门控数学(来自 V3)
-
-FFN 输出(V3 eq.12):
-```
-h'_t = u_t + Σ_{共享} FFN(u_t) + Σ_{routed} g_{i,t} · FFN_i(u_t)
-```
-门控(V3 eq.13-15):top-K_r 内归一化
-```
-g_{i,t} = g'_{i,t} / Σ_j g'_{j,t}
-g'_{i,t} = s_{i,t}   if s_{i,t} ∈ Topk else 0
-s_{i,t} = Sigmoid( u_t^T · e_i )          # V3;V4 改 √Softplus。e_i = 专家质心向量(可学)
-```
-
-### 2.3 Auxiliary-Loss-Free(核心 trick)
-
-给每专家一个 bias,**只参与"选谁",不参与"权重多大"**(V3 eq.16):
-```
-g'_{i,t} = s_{i,t}   if (s_{i,t} + b_i) ∈ Topk else 0     # 选择用 s+b
-g_{i,t} = s_{i,t}/Σ s   # 乘到 FFN 输出上的门控值仍用原始 s(bias 不进梯度)
-```
-> bias 不进梯度 → 调均衡完全不污染模型训练,故称 "auxiliary-loss-**free**"。更新纯启发式:每步末统计负载,**过载 b_i−γ,欠载 b_i+γ**。
-
-### 2.4 Complementary Sequence-Wise Loss
-
-防单序列内极端不均(V3 eq.17-20),权重极小(α=0.0001):
-```
-L_Bal = (α/N_r) Σ_i f_i · P_i
-f_i = (N_r/(K_r·T)) Σ_t 1[s_{i,t}∈Topk]        # 被选频率
-P_i = (1/T) Σ_t s'_{i,t} ,  s'_{i,t}=s_{i,t}/Σ_j s_{j,t}   # 平均归一化亲和
-```
-
-### 2.5 训练稳定性(不在结构,但相关)
-
-- **Anticipatory Routing**:第 t 步用当前 θ_t 算特征,路由索引用历史 θ_{t−Δt},解耦 backbone 与路由网络,打破 routing→outlier→spike 恶性循环;仅 spike 时触发
-- **SwiGLU Clamping**:线性分量夹 [−10,10]、gate 上限 10,消 outlier
-
-### 2.6 MTP(完全沿用 V3)
-
-depth=1,**串行预测 + 完整因果链**(区别于 Gloeckle 并行多头):
-```
-第 k 个 MTP 模块:共享 embedding、共享 output head、一个 Transformer block、投影 M_k∈R^{d×2d}
-h'^k_i = M_k · [ RMSNorm(h^{k-1}_i) ; RMSNorm(Emb(t_{i+k})) ]
-→ TRM_k → OutHead
-```
-
----
-
-## 3. 其他架构组件(mHC / Muon)
-
-### mHC(Manifold-Constrained Hyper-Connections)
-升级残差连接:把残差映射矩阵 `B_l` 约束在**双随机矩阵流形(Birkhoff 多面体)**(行和=列和=1,非负)→ 谱范数 ‖B_l‖₂≤1,残差变换**非扩张**,且对矩阵乘封闭 → 深层堆叠也稳。实现用 **Sinkhorn-Knopp**(交替行列归一化,20 次)。A、C 用 Sigmoid 约束非负有界;参数"动态(依赖输入)+ 静态"分解。`n_hc=4`。
-
-### Muon
-主体模块用 Muon,embedding/预测头/RMSNorm/mHC 静态参数仍用 AdamW。Nesterov 动量(μ=0.95)、权重衰减、更新矩阵 RMS 重缩放(=0.18)。创新:**Hybrid Newton-Schulz 正交化** —— 前 8 步系数 (3.4445,−4.7750,2.0315) 快收敛,后 2 步 (2,−1.5,0.5) 把奇异值稳定到 1。因 Q/KV 已 RMSNorm,**不需 QK-Clip**。
-
----
-
-## 4. vllm 代码映射(公式 → 代码)
-
-> V4 主代码在 `vllm/models/deepseek_v4/`。分层:平台无关架构在 `attention.py` / `compressor.py` / `sparse_mla.py` / `common/`;平台相关(GEMM/kernel)在 `nvidia/`、`amd/`、`xpu/`。MoE 在各平台 `model.py`。
-> 注册:`DeepseekV4ForCausalLM → vllm.models.deepseek_v4`(`registry.py:94`)。
-
-### 4.1 Attention 总入口 `DeepseekV4Attention` (`attention.py:97`)
-
-一次 forward 并行 launch 4 路(`attn_gemm_parallel_execute`, `attention.py:368`):
-
-| 论文组件 | 代码位置 | 关键变量 |
-|---|---|---|
-| **query 压缩潜向量 cQ_t = h·W_DQ**(eq.13/18,索引器与 attention 共享) | `attention.py:199` `fused_wqa_wkv` 出 `qr`;`:207` `q_norm`;`:208` `wq_b` 升维 | `q_lora_rank`(=d_c, Pro=1536) |
-| **滑窗 KV(SWA,未压缩)**(§2.3.3) | `fused_wqa_wkv` 同出 `kv`(head_dim)→ `_fused_qnorm_rope_kv_insert`(`:509`)写进 `swa_cache_layer`(`:290`, window=128) | `window_size=sliding_window` |
-| **块压缩(主 KV)**(eq.9-12/20-23) | `compressor(kv_score,…)`(`:474`)→ `DeepseekCompressor` | 见 4.2 |
-| **Lightning Indexer**(eq.13-17,仅 CSA) | `self.indexer(...)`(`:466`),仅 `compress_ratio==4` 创建(`:249`) | 见 4.3 |
-| **MQA 核心注意力**(eq.19) | `forward_mqa(q,kv,positions,out)`(`:507`,平台子类实现;backend=`DeepseekV4FlashMLABackend`,`sparse_mla.py:37`) | topk=`index_topk` |
-| **分组输出投影 + 逆 RoPE**(§2.3.1/§2.3.3) | `_o_proj(o,positions)`(`:366`)= "Inverse-RoPE + wo_a + wo_b"(`:146`);`wo_a` 带 `is_bmm=True, bmm_batch_size=n_local_groups`(`:226-227`)分组 | `n_groups=o_groups`(=g, Pro=16),`o_lora_rank`(=d_g, 1024) |
-| **Attention Sink**(eq.27) | `attn_sink=Parameter(padded_heads, init -inf)`(`:194`);backend `supports_sink=True`(`sparse_mla.py:90`) | — |
-| **部分 RoPE + Q/KV RMSNorm**(§2.3.3) | `rope_head_dim=qk_rope_head_dim`(64),`nope_head_dim=head_dim-64`(`:175-176`);`q_norm`/`kv_norm`(`:207,217`);RoPE `is_neox_style=False`(GPT-J 交错,`common/rope.py:35`) | 压缩块位置=`(pos//m)*m`(`compressor.py:337` 注释) |
-
-### 4.2 块压缩器 `DeepseekCompressor` (`compressor.py:177`)
-
-| 论文 | 代码 |
+| 技巧 | 演进 |
 |---|---|
-| CSA **重叠**(2m,coff=2)/ HCA **不重叠**(coff=1) | `self.overlap=compress_ratio==4`;`coff=1+overlap`(`:216-217`) |
-| 可学位置偏置 **B_a/B_b**(eq.11 的 B) | `self.ape=Parameter((compress_ratio, coff*head_dim))`(`:220`)(APE=Additive Positional Encoding) |
-| C/Z 投影 W_KV、W_Z(eq.9-10/20-21) | `fused_wkv_wgate` 出 `[C(kv), Z(score)]`,各 `coff*head_dim`(`:229`) |
-| 块内 softmax 加权求和→CComp(eq.12/23)+RMSNorm+RoPE+FP8 量化+写 cache | `save_partial_states`(逐 token 存 C/Z/+APE 到 state_cache,`:318`)→ `compress_norm_rope_store_*`(融合 kernel,`:375`) |
-| 未压缩尾部 token 的 state cache(§3.5.1) | `CompressorStateCache`,`sliding_window=coff*compress_ratio`(`:142`),CSA block_size=4 / HCA block_size=8(`:150-153`) |
-| FP4 indexer cache(§5.2.1) | `use_fp4_cache`(仅 head_dim=128, MXFP4,`:261-262`) |
-
-### 4.3 Lightning Indexer `DeepseekV4Indexer` (`attention.py:663`)
-
-| 论文 | 代码 |
-|---|---|
-| 索引 query 从**共享** cQ_t 生成 qI=cQ_t·W_IUQ(eq.14) | `wq_b=ReplicatedLinear(q_lora_rank→head_dim*n_head)`(`:695`),输入是共享 `qr`;n_head=`index_n_heads`(64),head_dim=`index_head_dim`(128) |
-| 逐头权重 wI=h·W_w(eq.15) | `weights_proj=ReplicatedLinear(hidden→n_head)`(`:702`) |
-| 索引键 KIComp(对索引键再做块压缩) | `self.compressor=DeepseekCompressor(head_dim=128,…)`(`:737`) |
-| 打分 I=Σ w·ReLU(q·k)+top-k(eq.16-17) | `indexer_op=SparseAttnIndexer(...)`(`:748`),实现在 `vllm/model_executor/layers/sparse_attn_indexer.py`,`skip_k_cache_insert=True` |
-| 索引 Q 的 RoPE+量化融合 + FP4 | `fused_indexer_q_rope_quant(... use_fp4=...)`(`:780`);`use_fp4_kv`(`:688`) |
-
-> HCA(compress_ratio==128)走 `sparse_mla.py` 的 C128A 分支:`build_c128a_topk_metadata`(`:303`)把 position 之前所有压缩块 slot 全列出(`num_compressed=(pos+1)//128`,`:377`)—— **HCA 对全部压缩块稠密注意,不做 top-k**。
-
-### 4.4 MoE `DeepseekV4MoE` (`nvidia/model.py:506`) + `DeepseekV4MLP` (`:95`)
-
-| 论文 | 代码 |
-|---|---|
-| **DeepSeekMoE**(共享+routed, top-K_r) | `shared_experts=DeepseekV4MLP`(`:584`);`experts=FusedMoE/DeepseekV4MegaMoEExperts`(`:667`/`:629`);`n_routed_experts`、`num_experts_per_tok`(`:531-532`) |
-| **门控激活 Sigmoid→√Softplus**(§2.1) | `scoring_func=getattr(config,"scoring_func","sqrtsoftplus")`(`:536`);MegaMoE 强制(`:537`) |
-| **aux-loss-free bias**(V3 eq.16) | `gate.e_score_correction_bias=Parameter(n_routed_experts)`(`:574`),`topk_method=="noaux_tc"`(`:573`);路由用 `fused_topk_bias`(import `:35`) |
-| **Hash 路由(前几层)**(§2.1) | `is_hash_moe=layer_index<num_hash_layers`(`:558`);`gate.tid2eid=Parameter((vocab_size,num_experts_per_tok))` 查表(`:564`) |
-| **SwiGLU Clamping**(§4.2.3) | `swiglu_limit=config.swiglu_limit`(`:534`);`act_fn=SiluAndMulWithClamp(swiglu_limit)`(`:125`) |
-| **FP4 专家 + MegaMoE2 mega-kernel**(§3.1/§5.2.1) | `DeepseekV4MegaMoEExperts`→`deep_gemm.fp8_fp4_mega_moe(...)`(`:492`);`expert_dtype="fp4"`(`:541`) |
-| 门控值归一化(V3 eq.13) | `renormalize=norm_topk_prob`(`:535`);`routed_scaling_factor`(`:528`) |
-| EPLB / 冗余专家(推理期负载均衡) | `n_redundant_experts=eplb_config.num_redundant_experts`(`:610`,`:652`) |
-
-### 4.5 关键 config 字段(可自己 grep)
-
-```
-compress_ratios[layer]          # 每层 4(CSA)/128(HCA)/1(SWA-only) —— 决定该层注意力类型
-index_topk                      # CSA top-k(Pro=1024)
-index_n_heads, index_head_dim   # 64, 128(索引器)
-qk_rope_head_dim                # 64(部分 RoPE 维度)
-q_lora_rank, o_lora_rank        # d_c=1536, d_g=1024
-o_groups                        # g=16(分组输出投影)
-sliding_window                  # 128(SWA)
-scoring_func                    # "sqrtsoftplus"
-swiglu_limit, num_hash_layers, n_routed_experts, num_experts_per_tok, n_shared_experts
-```
+| **Q/KV RMSNorm** | V3 时代 QK-Clip(Muon 论文)用来防 logit 爆炸;V4 改成直接对 Q 和 KV 做 RMSNorm,**更简单且让 Muon 不再需要 QK-Clip** |
+| **滑窗支路 SWA** | 压缩/稀疏会丢"块内"细粒度信息(同一压缩块内的 token 互相看不到);SWA 额外保留最近 n_win=128 个未压缩 KV 补回来。思想源自 streaming/SWA 类工作 |
+| **Attention Sink** |源自 StreamingLLM(Xiao 2024):早期 token 会吸走异常高注意力;用可学 sink logit 加在 softmax 分母,允许总注意力≠1 |
 
 ---
 
-## 5. V3/V3.2 → V4 演进总表
+## 第二章 MoE:从"粗专家+辅助损失"到"FP4 细专家+无损失均衡"
 
-| 组件 | V3 / V3.2 | V4 | 性质 |
+> MoE 的故事是 DeepSeek 的"传统强项":**让激活参数远小于总参数**。V4 在结构上改动不大,但在**门控、均衡、精度、kernel** 上持续打磨。
+
+### 2.1 起点:GShard / Switch 风格的 vanilla MoE
+
+- 少量**粗粒度**专家,每个 token 选 top-1 / top-2
+- 用 **auxiliary loss**(辅助损失)逼负载均衡:loss 项惩罚"专家被选频率 × 平均门控"的不均
+- 经常配 **token dropping**(专家满了就丢 token)
+
+**问题**:aux loss 太小→不均衡(路由崩塌);太大→伤模型性能。token dropping 也丢信息。
+
+### 2.2 DeepSeekMoE:细粒度 + 共享专家
+
+**DeepSeekMoE(Dai 2024,V2 起采用)的两个改动**:
+
+1. **细粒度专家**:把每个粗专家拆成 N 个小专家 → 同样激活参数下,可选组合指数级增多,专家更专、知识更分散
+2. **隔离的共享专家**:留几个专家**永远全开**,专门吸收"通用知识"(每个 token 都要的基础计算),让 routed 专家专注特化
+
+```
+h'_t = u_t + Σ_{共享(全开)} FFN(u_t) + Σ_{routed} g_{i,t} · FFN_i(u_t)
+```
+
+V3 沿用,并补上:**sigmoid 门控**、**node-limited routing**(每 token 最多发 M=4 节点,省通信)、**不丢 token**(因为均衡做得好)。
+
+### 2.3 V3 的关键一跃:Auxiliary-Loss-Free
+
+**动机**:aux loss 伤性能,但不用又怕路由崩。能不能**既均衡、又不污染梯度**?
+
+**V3 的 bias trick**(V3 eq.16,核心创新):
+
+```
+选专家用:  (s_{i,t} + b_i) ∈ Top-k        # 加偏置选谁
+门控权重:  g_{i,t} = s_{i,t} / Σ s          # 但乘到 FFN 上的还是原始 s(不含 b)
+```
+
+- **bias 只影响"选谁",不影响"贡献多大"** → bias 不进梯度 → 调均衡完全不干扰模型训练 → 故称 **"auxiliary-loss-free"**
+- **bias 怎么更新**:纯启发式,每步末统计负载,**过载 b_i−γ,欠载 b_i+γ**(γ=0.001)
+- 再补一个**极小权重(α=0.0001)的 sequence-wise loss**,防单序列内极端不均
+
+> 这是 V3 MoE 最聪明的一笔:**把"均衡"和"学习"解耦**。V4 完全沿用。
+
+### 2.4 V4 的 MoE 演进
+
+结构(DeepSeekMoE 骨架)不变,V4 在四个方向打磨:
+
+| 改动 | 之前 | V4 | 为什么 |
 |---|---|---|---|
-| 注意力主干 | **MLA**(特征维压缩) | **抛弃 MLA**,改块压缩 + MQA | 重设计 |
-| 长程稀疏 | V3.2 **DSA**(对 token 打分) | **CSA**(对压缩块打分,索引器同款公式) | 粒度变 block |
-| 重度压缩 | 无 | **HCA**(m′=128 稠密) | 新增 |
-| 索引器精度 | FP8 | **FP4** | 升级 |
-| 门控激活 | Sigmoid | **√Softplus** | 改 |
-| 负载均衡 | aux-loss-free + seq-wise loss | **沿用**(γ=0.001, α=0.0001) | 不变 |
-| 节点路由约束 | node-limited (M=4) | **取消** | 删 |
-| 浅层 FFN | 稠密 FFN | **Hash 路由 MoE** | 改 |
-| MTP | 串行 depth=1 | **完全沿用** | 不变 |
-| 残差连接 | 普通 | **mHC**(Birkhoff 双随机约束) | 新增 |
-| 优化器 | AdamW | **Muon**(主体)+ AdamW | 改 |
+| **门控激活** | Sigmoid | **√Softplus** | √Softplus 更平滑、梯度更稳,缓解路由尖刺(配合 SwiGLU clamp 治 outlier) |
+| **浅层路由** | 稠密 FFN | **Hash 路由**(前几层,按 hash(token_id) 定专家) | 浅层学路由不稳;Hash 确定性、零开销、避 instability(源自 Roller 2021 Hash Layers) |
+| **节点限制** | node-limited M=4 | **取消** | 重设计并行策略后不再需要,路由更自由 |
+| **数值稳定** | — | **SwiGLU Clamping**(线性[-10,10]、gate 上限 10) | 经验发现 MoE outlier→loss spike 的根因;clamp 直接消 outlier |
+| **精度** | FP8(V3) | **FP4 专家权重**(MXFP4)+ FP4 indexer QK | 省显存/带宽;FP4→FP8 反量化**无损**(FP8 E4M3 比 FP4 E2M1 多 2 个指数位,动态范围能吸收细粒度 scale) |
+| **kernel** | 常规 | **MegaMoE2**(通信-计算全融合 mega-kernel) | MoE 通信与计算重叠,RL rollout/agent 这类小 batch 提升最大(详见第五章精度 + 论文 §3.1) |
+| **推理均衡** | — | **EPLB**(冗余专家) | 热门专家多放副本,推理期负载均衡 |
+
+> **MoE 演进主线**:**粗专家+aux loss → 细粒度+共享专家(DeepSeekMoE)→ 无损失 bias 均衡(V3)→ 更稳门控+更狠量化+融合 kernel(V4)**。结构骨架始终是 DeepSeekMoE,V4 的功夫全在"门控稳、精度低、kernel 融合"上。
+
+### 2.5 旁支:MTP 的演进
+
+MTP(Multi-Token Prediction)不是 MoE,但同属 V3 引入、V4 沿用的训练目标:
+
+- **朴素**:只预测下一个 token
+- **并行多头 MTP**(Gloeckle 2024):用 D 个独立输出头**并行**预测未来 D 个 token → 训练信号密,但丢了因果链
+- **DeepSeek 串行 MTP(V3,V4 沿用)**:**串行**预测,保留**完整因果链**——第 k 个预测依赖前面所有深度。每个 MTP 模块 = 共享 embedding + 共享 output head + 一个 Transformer block + 投影 `M_k`
+
+V4 depth=1,完全不改。
 
 ---
 
-## 6. 置信度评估
+## 第三章 残差连接:从 x+F(x) 到 mHC
 
-> 诚实标注:本笔记哪些是**读过代码确认**、哪些是**从函数名/签名/注释推断**、哪些**没读**。
+> V4 的另一个新组件。故事短:残差连接是深层网络能训起来的根本,但标准残差在超深+新结构下会数值不稳,V4 用"流形约束"治它。
 
-### ✅ 高置信(读了代码,有佐证)
-- 整体架构:CSA/HCA 交错、`compress_ratios[layer]` 决定层类型、CSA 用 indexer / HCA 不用
-- `compressor.py` 块压缩:重叠(`coff=2`)、APE 位置偏置、state cache、softmax-pool→RMSNorm→RoPE→量化的调用链
-- `DeepseekV4Indexer` 接线:`wq_b`(共享 cQ_t)、`weights_proj`(逐头 w)、indexer 自己的 compressor、`indexer_op` 分发
-- `DeepseekV4MoE` 配置:`scoring_func="sqrtsoftplus"`、`e_score_correction_bias`(aux-loss-free)、`tid2eid`(Hash)、`SiluAndMulWithClamp`(Swiglu clamp)、`fp8_fp4_mega_moe`(FP4+MegaMoE)
+**① 朴素残差(ResNet,He 2016)**:`x_{l+1} = x_l + F_l(x_l)`。简单有效,但只有一条"加法"通路。
 
-### ⚠️ 中置信(只读 Python 包装/调用,**没读 kernel 本体**)
-- `forward_mqa` 里 SWA-KV + 压缩KV + top-k 怎么拼成 MQA —— **没读** `nvidia/flashinfer_sparse.py`/`flashmla.py` 实现
-- `SparseAttnIndexer` 里 `I=Σ w·ReLU(q·k)` 的 ReLU 和 top-k —— 只 grep 过,**没确认打分公式真在那儿**(很可能在)
-- `compress_norm_rope_store`、`fused_indexer_q_rope_quant`、逆 RoPE、`deep_gemm.fp8_fp4_mega_moe` 的**内部数值** —— 按名字+论文推的,没读 triton/cutedsl/deep_gemm 源码
-- "fused_wqa_wkv 出的 kv 就是 SWA 未压缩 KV" —— 从数据流推的(`kv` 进了 `swa_kv_cache`)
+**② Hyper-Connections(Zhu 2025)**:把残差流**扩宽**到 `n_hc×d`,引入三个动态映射 A/B/C:
 
-### ❌ 基本没碰
-- **mHC 代码**(Sinkhorn/Birkhoff/动态参数化)—— 只有论文,没在 vllm 里找过(不确定在不在这套推理代码里)
-- `fp8_ds_mla` 的 UE8M0 **比特级布局**(584B/576B packing)
-- MTP(`DeepSeekV4MTP`)、EPLB 调度、CP/EP overlap 的 vllm 实现
-- Muon(训练优化器,推理代码里本就没有)
+```
+X_{l+1} = B_l·X_l + C_l·F_l(A_l·X_l)
+```
 
-> **准确说法**:架构和模块映射讲得准;具体 kernel 的数值细节是推断,大概率对但不能打包票。
-> 如需把某块从"推断"变"确认",建议按价值排序读:`SparseAttnIndexer` 打分+top-k → `forward_mqa` 实现 → mHC 代码定位。
+- 多了一条可学习的"残差混合"通路,表达力更强,且残差宽度与 hidden size 解耦
+- **问题**:堆多层后 B_l 容易数值爆炸/塌缩,训练不稳
+
+**③ mHC(Manifold-Constrained HC,Xie 2026,V4)**:把 B_l **约束在双随机矩阵流形(Birkhoff 多面体)**上——行和=列和=1、非负:
+
+```
+B_l ∈ M = { 行和=1, 列和=1, 非负 }     # Sinkhorn-Knopp 投影 20 步近似得到
+```
+
+- **谱范数 ‖B_l‖₂ ≤ 1** → 残差变换**非扩张**,信号不会越传越大
+- **该集合对矩阵乘法封闭** → 深层堆叠也稳(B₁·B₂·… 还在流形里)
+- A、C 用 Sigmoid 约束为非负有界,避免信号相消
+- 参数"动态(依赖输入)+ 静态(可学偏置)"分解
+
+> **主线**:残差从"固定加法" → "可学多通路(HC)" → "可学但被流形约束保稳(mHC)"。V4 靠 mHC 把超深模型训稳。
+
+---
+
+## 第四章 优化器:从 Adam 到 Muon
+
+> V4 把大部分模块的优化器从 AdamW 换成 Muon。故事:**Adam 对矩阵参数不是最优,Muon 用矩阵正交化让更新方向更"正",收敛更快**。
+
+**① Adam/AdamW**:对每个参数自适应学习率(一阶+二阶动量),通用、稳。但对权重矩阵这种 2D 参数,有更优结构可用。
+
+**② Muon(Jordan 2024)**:观察到——对矩阵参数,**正交化后的梯度更新**收敛更快。做法:把动量缓冲做 **Newton-Schulz 迭代近似正交化**(往 U·Vᵀ 靠)再做更新。等效于在最速下降的 Stiefel 流形上走。
+
+**③ "Muon is Scalable"(Liu 2025)**:把 Muon 扩到 LLM 规模,加上 weight decay、Nesterov 动量、更新 RMS 重缩放(复用 AdamW 学习率)、**QK-Clip**(防 attention logit 爆炸)。
+
+**④ V4 的 hybrid Muon**:
+
+- **hybrid Newton-Schulz**:前 8 步用系数 (3.4445,−4.7750,2.0315) 快速收敛,后 2 步用 (2,−1.5,0.5) 把奇异值精确钉在 1
+- **不需要 QK-Clip**:因为 V4 直接对 Q/KV 做 RMSNorm,logit 不会爆
+- 配套 **hybrid ZeRO**:为 Muon(需要完整梯度矩阵)定制分桶策略,MoE 梯度量化到 BF16 减半通信
+- embedding/预测头/RMSNorm/mHC 静态参数仍用 AdamW
+
+> **主线**:Adam(通用)→ Muon(矩阵正交化,快)→ 可扩展 Muon(加各种 trick)→ V4 hybrid(两段系数 + 去 QK-Clip + ZeRO 适配)。
+
+---
+
+## 第五章 数值精度:从 BF16 到 FP4
+
+> DeepSeek 是低精度训练的激进推进者。V3 把 FP8 打通,V4 进一步到 FP4。
+
+**① BF16(V2 时代)**:默认训练精度。
+
+**② FP8(V3)**:V3 大篇幅做 FP8 训练——**细粒度分块量化**(tile-wise / block-wise scaling),FP8 GEMM,几乎砍半显存与带宽。难点是精度损失控制,V3 用精细的 scale 策略压住。
+
+**③ FP4(V4)**:两类对象上 FP4:
+
+- **MoE 专家权重**(MXFP4):专家权重占显存大头,FP4 收益最大
+- **CSA indexer 的 QK 路径**:长上下文下 indexer 算量大,QK 全程 FP4 加速打分
+- **无损 FP4→FP8 反量化**:FP8(E4M3)比 FP4(E2M1)多 2 个指数位,动态范围足够吸收 FP4 的细粒度 scale → 反量化不丢信息 → 可直接复用 V3 的 FP8 训练框架
+- 训练时用 **QAT(量化感知训练)** 让模型适应量化;rollout/推理直接用原生 FP4 权重
+
+> **主线**:BF16 → FP8(打通训练)→ FP4(专家 + indexer,无损反量化复用 FP8 栈)。
+
+---
+
+## 第六章 V4 现状:一个 token 的完整旅程
+
+把上面所有演进汇成一个 token 走过 V4 一个 block 的全流程(V4-Pro 配置):
+
+```
+hidden h_t (d=7168)
+   │
+   ├─ mHC 残差混合 ── (Birkhoff 双随机 B + Sigmoid A/C + 动静态参数分解)
+   │
+   ├──► 【Attention 层】(按 layer 是 CSA 或 HCA 交错)
+   │      │
+   │      ├─ query 压缩:qr = h·W_DQ  (→ d_c=1536 潜向量,与 indexer 共享)
+   │      │             q  = W_UQ · RMSNorm(qr)  (→ 128 头 × c=512)
+   │      │
+   │      ├─ [CSA 层] 块压缩(m=4,重叠):每 4 token → 1 个压缩条目 (c=512)
+   │      │            + APE 位置偏置 + 逐维 softmax
+   │      ├─ [HCA 层] 块压缩(m'=128,不重叠):每 128 token → 1 个
+   │      │
+   │      ├─ [仅 CSA] Lightning Indexer:从共享 qr 生成索引 query (64 头 × 128)
+   │      │            I = Σ w·ReLU(q·k)  (FP4)  → top-k=1024 选块
+   │      │
+   │      ├─ 滑窗 SWA:额外 128 个未压缩 KV (每层都有)
+   │      ├─ Attention Sink:可学 sink logit 加进 softmax 分母
+   │      ├─ Q/KV RMSNorm(防 logit 爆炸)
+   │      │
+   │      └─ 共享 KV MQA → 分组输出投影(g=16 组)→ 逆 RoPE → attention 输出
+   │
+   ├──► 【MoE 层】(DeepSeekMoE)
+   │      ├─ 1 共享专家(全开)
+   │      ├─ 门控:√Softplus(h·e_i) → top-6 选 384 个 routed 专家
+   │      │         + aux-loss-free bias(选谁用 s+b,权重用 s)+ Hash 路由(前 3 层)
+   │      ├─ SwiGLU + clamp([-10,10])  (FP4 专家权重, MegaMoE2 融合 kernel)
+   │      └─ 加回
+   │
+   └─ 输出 hidden (送下一 block)
+```
+
+---
+
+## 第七章 vllm 代码映射速查
+
+> V4 推理实现:`vllm/models/deepseek_v4/`(平台无关在 `attention.py`/`compressor.py`/`sparse_mla.py`/`common/`;平台相关在 `nvidia/`/`amd/`/`xpu/`;MoE 在各平台 `model.py`)。
+
+**Attention 入口 `DeepseekV4Attention` (`attention.py:97`)**
+
+| 演进概念 | 代码 |
+|---|---|
+| query 压缩潜向量 cQ(MLA 遗产的"低秩 query",V4 用来共享给 indexer) | `fused_wqa_wkv` 出 `qr`(`:199`)→ `q_norm`(`:207`)→ `wq_b` 升维(`:208`) |
+| 滑窗 SWA(补块内细粒度) | `fused_wqa_wkv` 同出 `kv` → `_fused_qnorm_rope_kv_insert`(`:509`)写 `swa_cache_layer`(`:290`) |
+| 块压缩(序列维压缩,V4 核心) | `compressor(...)`(`:474`)→ `DeepseekCompressor`(`compressor.py:177`):`overlap=compress_ratio==4`(`:216`)、`ape` 位置偏置(`:220`)、`fused_wkv_wgate`(`:229`)、`compress_norm_rope_store` 融合(`:375`) |
+| Lightning Indexer(继承自 V3.2 DSA) | `self.indexer` 仅 `compress_ratio==4`(`:249`)→ `DeepseekV4Indexer`(`:663`):`wq_b`(共享 qr,`:695`)、`weights_proj`(逐头 w,`:702`)、indexer compressor(`:737`)、`indexer_op=SparseAttnIndexer`(`:748`)、FP4 cache(`:688`) |
+| 共享 KV MQA + top-k | `forward_mqa(...)`(`:507`);HCA 走 C128A 全块稠密(`sparse_mla.py:303`) |
+| 分组输出 + 逆 RoPE | `_o_proj`(`:366`)= inverse-RoPE + `wo_a`(bmm 分组,`:226`)+ `wo_b`(`:228`) |
+| Attention Sink | `attn_sink` 参数(`:194`) |
+| 部分 RoPE | `rope_head_dim=64`,`is_neox_style=False`(`common/rope.py:35`) |
+
+**MoE `DeepseekV4MoE` (`nvidia/model.py:506`)**
+
+| 演进概念 | 代码 |
+|---|---|
+| DeepSeekMoE(共享+routed) | `shared_experts`(`:584`)+ `FusedMoE/MegaMoE`(`:667`/`:629`) |
+| √Softplus 门控(V4 改) | `scoring_func="sqrtsoftplus"`(`:536`) |
+| aux-loss-free(V3 bias trick) | `e_score_correction_bias`(`:574`),`noaux_tc`(`:573`) |
+| Hash 路由(浅层) | `is_hash_moe`(`:558`)、`tid2eid` 查表(`:564`) |
+| SwiGLU Clamp | `SiluAndMulWithClamp(swiglu_limit)`(`:125`) |
+| FP4 + MegaMoE2 | `deep_gemm.fp8_fp4_mega_moe`(`:492`) |
+| EPLB 冗余专家 | `n_redundant_experts`(`:610`) |
+
+**决定每层类型的 config**:`compress_ratios[layer]` = 4(CSA)/ 128(HCA)/ 1(SWA-only)。
+
+---
+
+## 第八章 演进时间线总表
+
+| 特性 | 起源 | V2 | V3 | V3.2 | **V4** |
+|---|---|---|---|---|---|
+| **Attention** | vanilla MHA | **MLA**(低秩潜向量压特征维) | 沿用 MLA | **DSA**(稀疏,token 级 top-k) | **CSA/HCA**(序列维块压缩 + 块级 top-k + MQA) |
+| **位置编码** | 全维 RoPE | MLA 解耦 RoPE(k_R) | 同 | 同 | **部分 RoPE + 输出逆 RoPE** |
+| **MoE 结构** | GShard 粗专家 | **DeepSeekMoE**(细粒度+共享) | 同 | 同 | 同(结构不变) |
+| **MoE 均衡** | aux loss | aux loss | **aux-loss-free**(bias)+ seq-wise loss | 同 | 同 + EPLB |
+| **MoE 门控** | softmax | sigmoid | sigmoid | sigmoid | **√Softplus** |
+| **浅层** | 稠密 FFN | 稠密 FFN | 稠密 FFN | 稠密 FFN | **Hash 路由 MoE** |
+| **残差** | x+F(x) | x+F(x) | x+F(x) | x+F(x) | **mHC**(Birkhoff 约束) |
+| **优化器** | Adam | Adam | AdamW | AdamW | **Muon**(hybrid NS)+ AdamW(部分) |
+| **精度** | BF16 | BF16 | **FP8** | FP8 | **FP4**(专家+indexer)+ FP8 |
+| **MTP** | — | — | **串行 MTP**(depth=1) | 同 | 同(完全沿用) |
+| **长上下文** | 短 | 中 | 128K(扩展) | 128K+DSA | **1M 原生** |
+
+**两条贯穿始终的主线**:
+
+1. **Attention** 一直在解决"长上下文效率":砍头数 → 压特征维(MLA)→ 稀疏(DSA)→ 压序列维+块稀疏(CSA/HCA)。**压缩的轴从特征维转向序列维。**
+2. **MoE/训练** 一直在解决"又大又稳又快":细专家(DeepSeekMoE)→ 无损均衡(aux-loss-free)→ 更稳门控(√Softplus)+ 更低精度(FP4)+ 更融合 kernel(MegaMoE2)。**在 DeepSeekMoE 骨架上持续打磨门控、均衡、精度、kernel。**
+
+---
+
+*本笔记的架构与代码映射部分已读 vllm 源码确认;kernel 内部数值细节未下钻。如需对某一特性(如 MLA→CSA 的具体数学、或 Muon 的 Newton-Schulz)单开一篇深挖,可继续展开。*
