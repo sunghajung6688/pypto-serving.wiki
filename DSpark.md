@@ -3,7 +3,7 @@
 > DSpark 是 DeepSeek 为 **DeepSeek-V4 服务系统**设计的投机解码(speculative decoding)框架,
 > 已在生产中替换 V4 的 MTP-1 基线。它解决两大痛点:① 并行 drafter 的后缀接受率衰减;② 高并发下无脑验证浪费 batch 容量。
 >
-> 本文按 **背景 → 两大机制 → 训练 → 分析 → V4 生产部署 → 与 V4 架构的连接** 展开,讲清每个设计的动机与数学。
+> 本文按 **背景 → 两大机制 → 训练 → 分析 → V4 生产部署 → 与 V4 架构的连接 → DeepSpec 代码映射** 展开,讲清每个设计的动机与数学。
 > 依据:DSpark 论文(arXiv:2607.05147)+ DeepSeek-V4 架构。
 
 ---
@@ -39,8 +39,15 @@
   - [6.4 变长执行:与 V4 kernel 的接口](#64-变长执行与-v4-kernel-的接口)
   - [6.5 生产指标](#65-生产指标)
 - [7. 与 V4 架构的连接](#7-与-v4-架构的连接)
-- [8. 相关工作区分](#8-相关工作区分)
-- [9. 一页纸总结](#9-一页纸总结)
+- [8. 代码映射:DeepSpec 实现详解](#8-代码映射deepspec-实现详解)
+  - [8.1 仓库结构速览](#81-仓库结构速览)
+  - [8.2 draft 模型组装](#82-draft-模型组装)
+  - [8.3 Markov / RNN head](#83-markov--rnn-head)
+  - [8.4 三损失](#84-三损失)
+  - [8.5 confidence head + 评估 + 投机验证](#85-confidence-head--评估--投机验证)
+  - [8.6 哪些论文组件不在 DeepSpec](#86-哪些论文组件不在-deepspec)
+- [9. 相关工作区分](#9-相关工作区分)
+- [10. 一页纸总结](#10-一页纸总结)
 
 ---
 
@@ -408,7 +415,91 @@ DSpark 不是孤立工作,它和 V4 深度咬合:
 
 ---
 
-## 8. 相关工作区分
+## 8. 代码映射:DeepSpec 实现详解
+
+> DeepSpec 是 DSpark 论文配套的开源**训练 + 评估**代码库,含 Eagle3 / DFlash / DSpark 三种 drafter。本节把论文概念逐处对应到实现(`file:line`),并诚实标注哪些论文组件**不在这个仓库**。
+> 仓库结构:`deepspec/modeling/{dspark,eagle3}/`(draft 模型)、`deepspec/trainer/`、`deepspec/eval/`、`config/<algo>/`;入口 `train.py` / `eval.py`。下面以 Qwen3 目标为例(文件在 `deepspec/modeling/dspark/qwen3/`)。
+
+### 8.1 仓库结构速览
+
+| 目录 / 文件 | 职责 |
+|---|---|
+| `modeling/dspark/qwen3/modeling.py` | DSpark draft 模型(并行 backbone + Markov head + confidence head) |
+| `modeling/dspark/markov_head.py` | VanillaMarkov / GatedMarkovHead / RNNHead |
+| `modeling/dspark/loss.py` | 三损失(CE + TV + confidence BCE)+ 概率 τ 监控 |
+| `modeling/dspark/common.py` | AcceptRatePredictor、anchor 采样、block mask、DSparkForwardOutput |
+| `eval/dspark/draft_ops.py` | 推理期:生成 draft 块 + confidence logits + 静态阈值截断 |
+| `eval/dspark/evaluator.py` | DSpark 评估器(propose→verify 接入) |
+| `eval/base_evaluator.py` | 投机解码主循环 + 拒绝采样验证 |
+| `eval/dspark/confidence_head.py` | 置信度评估侧(ECE / AUC / Brier 可靠性图 = Figure 6) |
+| `config/dspark/dspark_qwen3_4b.py` | Table 1 的 Qwen3-4B 配置 |
+
+### 8.2 draft 模型组装(`modeling/dspark/qwen3/modeling.py`)
+
+| 论文概念 | 代码位置 |
+|---|---|
+| **DFlash 并行 backbone + KV 注入** `H_ctx = RMSNorm(W_c·[H^(l1);...])`(eq.2) | `:240-244` `self.fc`=W_c、`:245` `hidden_norm`=RMSNorm、`:373` 算 H_ctx |
+| **每层 K/V 注入** `K=[W_K·H_ctx; W_K·H_d]`(eq.3) | `:103-112` `k_ctx/k_noise`、`v_ctx/v_noise` → `torch.cat([k_ctx,k_noise],dim=1)` |
+| 注入用的目标层 `{l1,...,lm}` | `:225` `target_layer_ids`;Qwen3-4B 配 `[1,9,17,25,33]`(`config/...4b.py:14`) |
+| **共享 + 冻结**目标的 embedding / LM head | `:270-283` `initialize_embeddings_and_head`(拷贝)、`:285-287` `set_embedding_head_trainable(False)` |
+| **半自回归**:base logits + Markov 偏置 | `:482-487` `compute_logits` 出 base;`:488-493` `markov_head.apply_block_logits` 加偏置 |
+| **推理期串行采样** | `:309-333` `sample_draft_tokens` → `markov_head.sample_block_tokens`(`:328-333`) |
+| forward 返回 | `:518-525` `DSparkForwardOutput`(draft_logits / target_ids / eval_mask / confidence_pred / aligned_target_logits) |
+
+> 块内双向 attend 由 `create_dspark_attention_mask`(`common.py:78-106`)实现:同一 anchor 块内双向、跨块隔离、context 段因果。这对应 DFlash"所有位互相 attend + attend 注入上下文"。
+
+### 8.3 Markov / RNN head(`modeling/dspark/markov_head.py`)
+
+| 论文公式 | 代码 |
+|---|---|
+| **Markov 低秩** `B = W1·W2`,`B(x_{k-1},·)=W1[x_{k-1}]·W2`(eq.5,r=256) | `:8-90` `VanillaMarkov`:`markov_w1=nn.Embedding(V,r)`(W1)、`markov_w2=nn.Linear(r,V)`(W2);`sample_block_tokens`(`:55-90`)是左到右采样循环 |
+| **RNN head** `s_k=σ(W_g z)⊙s_{k-1}+(1−σ)⊙tanh(W_c z)`,`B_k=W2ᵀtanh(W_o z)`(eq.6) | `:125-284` `RNNHead`:`joint_proj=nn.Linear(2r+d,3r)`(`:145-147`,单投影切 gate/candidate/output);`_rnn_step`(`:149-173`);`s_0=0`(`:211`) |
+| (论文未提的变体)Gated Markov | `:93-123` `GatedMarkovHead`:门 `σ(W·[h;W1[x]])`(`:105-113`)调制 prev embedding |
+| 按 config 分发 | `:287-311` `build_markov_head(config)` 读 `markov_head_type` |
+
+> Qwen3-4B 配置用 `markov_head_type='vanilla'`(即论文默认的 Markov head)。
+
+### 8.4 三损失(`modeling/dspark/loss.py`)
+
+| 论文 | 代码 |
+|---|---|
+| 位置加权 `w_k = exp(−(k−1)/γ)`(§3.3) | `:25-37` `_build_loss_weight_mask`:`exp(−pos/loss_decay_gamma)`。**注**:代码 `loss_decay_gamma=4.0` 是**独立超参**,**≠ block_size=7**(论文 γ 一处指块长、一处指衰减常数,符号复用易混) |
+| `L_ce`(eq.9,α=0.1) | `:112-114` `F.cross_entropy` |
+| `L_tv = ‖p_d−p_t‖₁`(eq.10,α=0.9) | `:73-87` `_compute_local_l1_term`(代码叫 l1,实为 TV 的 2 倍) |
+| 接受率标签 `c*_k = 1−½‖p_d−p_t‖₁`(eq.8) | `:60-70` `_compute_accept_rate_3d` |
+| `L_conf` BCE(eq.11,α=1.0) | `:157-163` `binary_cross_entropy_with_logits(confidence_pred, accept_rate_3d.detach())` |
+| 合成 `L = α_ce·L_ce + α_tv·L_tv + α_conf·L_conf` | `:248-252`;分布式下 `×world_size`(`:288-292`) |
+| (调度器要的)概率 τ 估计 `Σ(1+cumprod(accept))` | `:54-55` `tau_probabilistic`(训练期监控指标) |
+
+> 训练用 `aligned_target_logits`(目标 LM head 前的 hidden 现算)做 TV 和 confidence 监督——正是论文 §5.1 的"hidden state 通信"优化:只传 hidden 不传全词表 logits。
+
+### 8.5 confidence head + 评估 + 投机验证
+
+| 论文概念 | 代码位置 |
+|---|---|
+| **confidence head** `c_k = σ(w·[h_k; W1[x_{k-1}]])`(eq.7) | 模块 `common.py:43-49` `AcceptRatePredictor`(单层 Linear→logit);input_dim=hidden+markov_rank(`modeling.py:262-267`);特征拼接 `[output_hidden; prev_embeddings]`(`modeling.py:506-513`,当 `confidence_head_with_markov=True`);逐位预测 `predict_confidence_step`(`modeling.py:292-307`) |
+| **置信度评估侧**(ECE/AUC/Brier,Figure 6) | `eval/dspark/confidence_head.py:30-172` `PerPositionConfidenceMetrics`;`observe`(`:345-375`)用 `cumprod(sigmoid(conf_logits))` 对比真实 `accept_prefix_mask` |
+| **投机验证 / 拒绝采样** `min(1, p_t/p_d)` + 前缀 cumprod | `eval/base_evaluator.py:243-258` `verify_draft_tokens`(`accept_prob=min(1,p_t/p_d)` → Bernoulli → `cumprod` 得前缀);`VerificationResult`(`:174-184`) |
+| **投机解码主循环** propose→verify→commit | `eval/base_evaluator.py:307-441` `generate_decoding_sample`;DSpark propose 入口 `eval/dspark/evaluator.py:99-132` `_propose` → `eval/dspark/draft_ops.py:96-153` `build_dspark_proposal` |
+| 推理期置信度截断(静态阈值 early-stop) | `draft_ops.py:82-93` `_confident_prefix_length`;`evaluator.py` 读 `args.confidence_threshold`(见 8.6) |
+
+### 8.6 哪些论文组件**不在** DeepSpec(诚实标注)
+
+全仓库 grep(`temperature_scaling / calibrat / sts / scheduler / SPS / prefix_sched / hardware`)确认:
+
+- **STS(Sequential Temperature Scaling)校准(§3.2.1)**:**仓库内无**实现。仅 `eval.py:40` 一句注释"calibration metrics collected when threshold=0.0"。校准靠 8.5 的可靠性数据离线做 / 留在生产侧。
+- **Hardware-Aware Prefix Scheduler(§3.2.2,Algorithm 1)**:**仓库内无** `SPS(·)` cost table、无全局贪心调度。评估只用**静态 `confidence_threshold`**(默认 0.0 = 不截断 = 定长验证)。
+- **异步因果屏障、变长 V4 kernel(index-attention / compress)改造(§5.2-5.3)**:也都不在(属 V4 生产服务系统)。
+
+> **结论**:DeepSpec 是**训练 + 离线评估**库——drafter 架构、三损失、confidence head 训练、拒绝采样验证、可靠性测量都在;论文的"服务侧"组件(STS、硬件调度、异步因果屏障、V4 kernel 变长改造)都不在其中。论文离线 Table 1(关掉调度器、定长验证)正好对应这个仓库能复现的部分。
+
+### 配置数值(Table 1 的 Qwen3-4B,`config/dspark/dspark_qwen3_4b.py`)
+
+`block_size=7`(γ)、`num_draft_layers=5`、`target_layer_ids=[1,9,17,25,33]`、`num_anchors=512`、`markov_rank=256`(r)、`markov_head_type='vanilla'`、`confidence_head_alpha=1.0`、`confidence_head_with_markov=True`、`loss_decay_gamma=4.0`、`ce_loss_alpha=0.1`、`l1_loss_alpha=0.9`;训练 `lr=6e-4`、`bf16`、10 epoch、global_batch=512、`torch_compile=True`。与论文 §4.1 一致(γ=7、5 层、r=256、α={0.1,0.9,1.0})。
+
+---
+
+## 9. 相关工作区分
 
 DSpark 的"并行 hidden 上加串行头"并非首创,但关键区别在**能否提供精确的逐 token 概率**(投机解码拒绝采样所需):
 
@@ -423,7 +514,7 @@ DSpark 的"并行 hidden 上加串行头"并非首创,但关键区别在**能否
 
 ---
 
-## 9. 一页纸总结
+## 10. 一页纸总结
 
 ```
 问题:投机解码里,并行 drafter 快但后缀衰减;无脑验证整块在高并发浪费 batch 容量
@@ -464,4 +555,4 @@ V4 生产:
 
 ---
 
-*本文基于 DSpark 论文(arXiv:2607.05147)。架构与算法部分已对照论文确认;V4 kernel 修改细节(index-attention/compress 的变长改造)停留在论文描述层面,未下钻到 vllm 实现。*
+*本文基于 DSpark 论文(arXiv:2607.05147)。架构与算法部分已对照论文确认;第 8 节的 DeepSpec 代码映射已对照源码逐行核对(`modeling.py` / `markov_head.py` / `loss.py` / `eval/*` / 配置),并确认 STS 校准与硬件感知调度器不在此开源仓库(属生产侧)。V4 kernel 修改细节(index-attention/compress 的变长改造)仍停留在论文描述层面,未下钻到 vllm 实现。*
