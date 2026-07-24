@@ -66,3 +66,28 @@ Mean ITL (ms):                           29.89
 Median ITL (ms):                         29.80
 P99 ITL (ms):                            30.79
 ==================================================
+
+============ Serving Benchmark Result ============
+Successful requests:                     16
+Failed requests:                         0
+Benchmark duration (s):                  30.73
+Total input tokens:                      2048
+Total generated tokens:                  16384
+Request throughput (req/s):              0.52
+Output token throughput (tok/s):         533.10
+Peak output token throughput (tok/s):    560.00
+Peak concurrent requests:                16.00
+Total token throughput (tok/s):          599.73
+---------------Time to First Token----------------
+Mean TTFT (ms):                          246.92
+Median TTFT (ms):                        250.76
+P99 TTFT (ms):                           307.75
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          29.78
+Median TPOT (ms):                        29.78
+P99 TPOT (ms):                           29.90
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           29.78
+Median ITL (ms):                         29.71
+P99 ITL (ms):                            31.41
+==================================================
