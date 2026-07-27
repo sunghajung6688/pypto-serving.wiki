@@ -41,13 +41,13 @@
 
 ### 2.1 核心思想
 
-一个 d 维向量 x，经过**随机正交旋转矩阵 R**（Haar 分布）后，每个坐标变成 i.i.d.、近似服从 `N(0, 1/d)` 的分布（d 较大时，由球面均匀分布的投影给出）。
+一个 d 维向量 x，经过**随机正交旋转矩阵 R**（Haar 分布，`R = qr(randn)`）后，仍均匀分布在单位球面 S^{d−1} 上。关键是：**球面均匀分布的任一坐标服从一个已知分布**（论文 Lemma 1）——严格是 (scaled/shifted) **Beta 分布** `f_X(x) ∝ (1−x²)^{(d−3)/2}`，高维下由**测度集中 + 中心极限定理**收敛到 `N(0, 1/d)`；且高维下各坐标**近独立**。
 
-既然旋转后**每个坐标的分布已知且独立**，就可以对每个坐标**单独**做最优标量量化，而不需要复杂的向量量化（VQ）搜索。这把"对整向量量化"降维成了"对一堆 i.i.d. 标量量化"，极大地简化了硬件实现。
+旋转的真正作用不是改变分布（球上仍球上），而是把**任意输入**"标准化"成一组分布已知、近独立的坐标 —— 这样就能用**同一套预计算的标量量化器**处理所有向量（data-oblivious），并对每个坐标**独立**做最优标量量化，而不需要复杂的向量量化（VQ）搜索。这把"对整向量量化"降维成"对一堆 i.i.d. 标量量化"，极大简化了硬件实现。
 
-整条流程还要单独把向量的 **L2 范数 γ 提取出来存成 1 个 FP32**，只对**归一化后的单位向量**做旋转与量化。反量化时再还原范数。
+整条流程还要单独把向量的 **L2 范数 γ 提取出来存成 1 个 FP32**，只对**归一化后的单位向量**做旋转与量化。这是**理论要求**：上述坐标分布只在**单位球**上成立（论文 Theorem 1/2 的 distortion 界都对 `‖x‖=1` 给出），所以必须先归一化；非单位向量则单独存 `γ`，反量化后 rescale（论文明确建议此法）。
 
-### 2.2 算法 1：PolarQuant（MSE 最优 —— 生产实际使用的就是这个）
+### 2.2 算法 1：PolarQuant（MSE 最优）
 
 **量化**：
 
@@ -72,18 +72,22 @@ x̂ = (R^T @ ŷ) · γ             ← 逆旋转 + 还原范数
 
 > 反量化时的 **"重新归一化到单位球"** 是 PolarQuant 精度的关键一步：量化会破坏单位长度，反量化时必须先把每个向量的长度拉回 1，再做逆旋转。当前 kernel 还把 **scale 乘在旋转域**（unrotate 之前），数学上 scale 可交换过线性 unrotate，但匹配 kernel 的算子顺序能对齐 rounding 点。
 
-### 2.3 算法 2：完整 TurboQuant（内积最优 = Alg1 + QJL）—— 未上生产
+### 2.3 算法 2：完整 TurboQuant（内积最优 = Alg1 + QJL）
 
-完整 TurboQuant 是两段式：**(b−1) bit PolarQuant + 1 bit QJL = b bit 总和**。
+**关键洞察：MSE 最优的 PolarQuant 对内积估计是有偏的。** 1-bit 极端情形下 `Q_mse(x)=sign(R·x)`、`dequant=√(2/πd)·R^T·z`，代入得 `E[⟨y, dequant(Q(x))⟩] = (2/π)·⟨y,x⟩` —— 乘性 bias `2/π ≈ 0.637`（bit 越高 bias 越小）。这对要保内积的 K cache 不利。
 
-- Stage 1：PolarQuant（b−1 bit）→ MSE 最优重建 `x_mse`，残差 `r = x − x_mse`
-- Stage 2：QJL（1 bit）对残差做符号投影，保证**内积无偏**：
+完整 TurboQuant（论文 Algorithm 2，`Q_prod`）用两段式消偏：**(b−1) bit PolarQuant + 1 bit QJL = b bit 总和**：
+
+- Stage 1：PolarQuant（b−1 bit）→ MSE 最优重建 `x̃_mse`，残差 `r = x − x̃_mse`（`E[‖r‖]` 很小）；
+- Stage 2：**QJL**（Quantized Johnson-Lindenstrauss）对残差做 1-bit 符号量化：
   ```
-  signs = sign(S @ r),  S: 正交投影矩阵
-  重建:  r̂ = √(π/2)/√d · ‖r‖ · S^T · signs
+  qjl = sign(S · r),         S ∈ R^{d×d},  i.i.d. N(0,1)
+  r̂   = √(π/(2d)) · ‖r‖ · S^T · qjl       ← 反量化
+  重建  x̂ = x̃_mse + r̂
   ```
+- 存储三元组 `(idx, qjl, ‖r‖)`。
 
-> **QJL 当前没有上生产。** 原因：softmax 会把 QJL 放大的方差直接转成 attention 噪声。当前 kernel 只用**纯 PolarQuant（算法 1）**。（decode draft 顶层签名里残留的 "QJL" 注释是早期实验痕迹，实际无 QJL 张量传入。）
+QJL 性质（论文 Definition 1 / Lemma 4）：内积**无偏** `E[⟨y, x̂⟩] = ⟨y,x⟩`，方差界 `Var ≤ (π/2)/d · ‖y‖²`。论文 Theorem 2 给 `Q_prod` 内积 distortion 上界 `≤ √(3π²)/d · ‖y‖² · 4^{−b}`（b=1,2,3,4 → 1.57/d, 0.56/d, 0.18/d, 0.047/d）。
 
 ### 2.4 K 与 V 的压缩策略
 
@@ -92,32 +96,50 @@ x̂ = (R^T @ ŷ) · γ             ← 逆旋转 + 还原范数
 | K cache | PolarQuant | 保**内积**（attention 分数 `Q@K^T`）|
 | V cache | PolarQuant (MSE) | 保 **MSE**（`softmax·V` 的重建）|
 
-当前实现中 K/V **统一走 PolarQuant**，区别仅在于 K 在量化前多了一步 RoPE。
+K/V 均用 PolarQuant，区别仅在于 K 在量化前多了一步 RoPE。
 
-### 2.5 Lloyd-Max 码本构造（解析法）
+### 2.5 Lloyd-Max 码本构造（连续 1D k-means）
 
-旋转后坐标 ~ `N(0, σ²)`，`σ = 1/√d`。最优标量量化器满足 Lloyd-Max 条件，用**解析的高斯 CDF/PDF**迭代求条件期望到收敛：
+最优标量量化在已知分布下等价于**连续一维 k-means**（论文 Eq. 4）：把 [−1,1] 划成 2^b 个区间，最优解是 **Voronoi 划分**——边界 = 相邻质心中点。这组条件即 **Lloyd-Max**（论文称 Max-Lloyd），两个条件交替迭代（各自单步降 MSE）到收敛：
 
 ```
-边界:  boundaries[i] = (centroids[i] + centroids[i+1]) / 2
-质心:  E[X | a < X < b] = σ · (φ(a/σ) − φ(b/σ)) / (Φ(b/σ) − Φ(a/σ))
-       φ = 标准正态 PDF，Φ = CDF
+边界:  boundaries[i] = (centroids[i] + centroids[i+1]) / 2          ← 最近邻条件
+质心:  c_i = E[X | X 落在 boundaries[i-1]..boundaries[i] 内]          ← 质心条件
 ```
 
-迭代收敛后得到 2^bits 个 centroid（升序）和 2^bits−1 个边界。4-bit 即 16 个 centroid、15 个边界。
+收敛后得 2^b 个升序 centroid + 2^b−1 个边界，预计算存表。在"中等高维 f_X ≈ 高斯"时，可用 `N(0, 1/d)`（`σ=1/√d`）的解析 CDF/PDF 求条件期望；1-bit 闭式解 `±√(2/π)/√d`，2-bit `{±0.453, ±1.51}/√d`。4-bit 即 16 个 centroid、15 个边界。
+
+**精度量级**（论文 Theorem 1，单位球 MSE distortion `D_mse ≤ √(3π/2)·4^{−b}`）：
+
+| bit b | 1 | 2 | 3 | **4** |
+|-------|---|---|---|-------|
+| D_mse ≈ | 0.36 | 0.117 | 0.03 | **0.009** |
+
+即 4-bit PolarQuant 在单位球上的归一化重建 MSE 约 0.009。
 
 ### 2.6 旋转矩阵
 
 | 类型 | 构造 | apply 成本 |
 |------|------|-----------|
-| Dense（生产 kernel 用）| `qr(randn)` → Haar 正交 | O(d²) |
+| Dense | `qr(randn)` → Haar 正交 | O(d²) |
 | Fast | `D₁ · H · D₂`（±1 对角 + Walsh-Hadamard）| O(d log d) |
 
-pypto kernel 用**每层独立的 dense 正交矩阵**，host 端一次性生成、作为 kernel 输入按层 slice（见 4.1.3 / 4.2.7）。
+采用**每层独立的 dense 正交矩阵**（`qr(randn)`），一次性生成、按层 slice 供给各层（落地细节见 4.1.3 / 4.2.7）。
 
 ### 2.7 非整数 bit / outlier 通道
 
-论文支持非整数 bit（如 2.5-bit、3.5-bit）：把通道拆成 outlier（高 bit）+ normal（低 bit）。**当前 kernel 未实现**，固定 4-bit 均匀。
+论文支持非整数 bit（如 2.5-bit、3.5-bit）：把通道拆成 outlier（高 bit）+ normal（低 bit），不同通道用不同 bit 预算。
+
+### 2.8 近最优性（信息论下界）
+
+论文用 **Shannon 下界（SLB）+ Yao 极大极小**（Theorem 3）证明：对**任何**量化器 `Q: R^d → {0,1}^{b·d}`，都存在困难输入使
+
+```
+D_mse(Q)  ≥ 4^{−b}                       # MSE 下界
+D_prod(Q) ≥ ‖y‖²/d · 4^{−b}              # 内积下界
+```
+
+而 TurboQuant 的上界（Theorem 1/2）只比下界多一个常数因子 `√(3π/2) ≈ 2.7`（b=1 时仅 ≈1.45），故称 **near-optimal**。实验上 KV cache 压缩 >5×，3.5 bit/channel 质量中性、2.5 bit 轻微退化（均论文数据）。
 
 ---
 
@@ -188,7 +210,25 @@ class KvQuantConfig:
 | `k_scales_pages` | FP32 | K 的 per-row L2 范数 γ（每行 1 个）|
 | `v_scales_pages` | FP32 | V 的 per-row L2 范数 γ |
 
-`init_kv_cache` 检查 `runtime.kv_quant_config.enabled`：是则按量化形状分配上述 4 个池；否则走 FP 的 `key_pages/value_pages`。`close()` 释放全部。
+`init_kv_cache` 检查 `runtime.kv_quant_config.enabled`：是则按量化形状分配上述 4 个池；否则走 FP 的 `key_pages/value_pages`（`close()` 释放全部）。所有池都是**扁平 2D**，`num_layers` 维度 fold 进首维 `cache_rows`：
+
+```
+cache_rows = num_layers × num_pages × num_kv_heads × page_size          # FP/TQ 共用同一 cache_rows
+quant_*_pages  : (cache_rows, head_dim // 2)   UINT8     # nibble-packed，每行 head_dim//2 字节
+*_scales_pages : (cache_rows, 1)               FP32      # 每行 1 个 γ
+key/value_pages: (cache_rows, head_dim)        BF16      # FP 对照
+```
+
+kernel 按「层 → 物理页 → KV head → 页内 token 槽」寻址（cache_rows 被 num_layers 等分）：
+
+```
+layer_cache_rows = num_pages × num_kv_heads × page_size              # 每层独占的一段
+layer_cache_base = layer_idx × layer_cache_rows
+cache_row        = layer_cache_base + (pbid × num_kv_heads + kvh) × page_size + offset
+                                                                     # pbid=物理页号, kvh=KV头, offset=页内 token 槽
+```
+
+quant 列宽 `head_dim//2`（nibble）、scales 列宽 1，与上面 `cache_row` 一一对应；这就是 prefill/decode 里 `quant_k_cache[cache_row, :]` / `quant_k_scales[cache_row, 0]` 的来源。
 
 页数由 `_compute_kv_cache_pages` 按 vLLM 式预算决定（`total × utilization − peak_non_kv`，profile warm-up 后调用），每页字节数由 `_kv_bytes_per_page` 给出（见 5.4）。
 
@@ -197,11 +237,11 @@ class KvQuantConfig:
 TQ 模式下 executor 走 `_compile_tq_kernels`（FP 走 `_compile_kernels`，二者并存）：
 
 1. **加载 lib 模块**：经 `_draft.py` loader 从 pypto-lib 读入 `prefill_tq` / `decode_tq` / `turboquant_kv`，把 `prefill_fwd_tq` / `decode_fwd_tq` 绑定到 `qwen3_l3_dispatch`。
-2. **形状校验**（`_validate_tq_shape` + `_validate_supported_shape`）：
-   - `max_batch_size` 必须等于 kernel 固定的 `BATCH`；
-   - `num_hidden_layers` 必须等于 kernel 融合的固定 `NUM_LAYERS`；
-   - padded vocab 必须等于 kernel 硬编码的 `VOCAB`，且 `vocab_size` 等于 `REAL_VOCAB`（padded-token masking 用）；
-   - `page_size` 强制为 128。
+2. **形状校验**（`_validate_tq_shape` + `_validate_supported_shape`）—— 以下都是 kernel **编译期写死的常量**，运行时改值必须重编 kernel：
+   - `max_batch_size` == `BATCH`：decode 用 `BATCH_TILE` 循环 + `[BATCH × TOTAL_Q_GROUPS × Q_HEAD_PAD, …]` 等静态 buffer，batch 直接出现在静态 shape 里；
+   - `num_hidden_layers` == `NUM_LAYERS`：层数循环上界虽取自权重动态 dim，但 cache 按 num_layers 等分寻址（见 4.1.2），层数不一致会破坏 `layer_cache_base` 的等分，故强制匹配；
+   - padded vocab == `VOCAB` 且 `vocab_size` == `REAL_VOCAB`：`lm_head_weight` 为 `[VOCAB, HIDDEN]`、输出 `[batch, VOCAB]`，VOCAB 是 padded 后的编译期常量；REAL_VOCAB 用于 padded-token 的有效 token masking；
+   - `page_size` == 128（`BLOCK_SIZE`）：attention 按 `BLOCK_SIZE=128` 分块，page_size 必须对齐（此约束 FP/TQ 共用）。
 3. **构造 `rot_matrices`**（`_build_tq_rot_matrices`）：
 
    ```python
@@ -237,7 +277,40 @@ TQ 模式下 executor 走 `_compile_tq_kernels`（FP 走 `_compile_kernels`，�
   - 中段是 `quant_k/v_cache, quant_k/v_scales, rot_matrices, tq_codebook`；
   - 尾部是 `wo, post_rms_weight, w_gate, w_up, w_down, final_norm_weight, lm_head_weight, logits`。
 
-  TQ 还会额外上传 4 个静态张量 `rot_matrices / tq_codebook / tq_prefill_rope_cos / tq_prefill_rope_sin`。
+**TQ 26 参数完整顺序**（`pl.Out` 的 `out` 计入第 26；host wrapper / dummy_args / runtime kernel_args 三处必须一致，提交时已做 4-artifact 对齐）：
+
+| # | prefill `qwen3_prefill_tq_host` | decode `qwen3_decode_tq_host` |
+|---|---|---|
+| 1  | hidden_states | hidden_states |
+| 2  | **seq_lens** | input_rms_weight |
+| 3  | input_rms_weight | wq |
+| 4  | wq | wk |
+| 5  | wk | wv |
+| 6  | wv | q_norm_weight |
+| 7  | q_norm_weight | k_norm_weight |
+| 8  | k_norm_weight | **seq_lens** |
+| 9  | rope_cos（静态 [4096,hd]） | block_table |
+| 10 | rope_sin（静态 [4096,hd]） | slot_mapping |
+| 11 | block_table | rope_cos（动态 [max_seq,hd]） |
+| 12 | slot_mapping | rope_sin（动态 [max_seq,hd]） |
+| 13 | quant_k_cache | quant_k_cache |
+| 14 | quant_v_cache | quant_v_cache |
+| 15 | quant_k_scales | quant_k_scales |
+| 16 | quant_v_scales | quant_v_scales |
+| 17 | rot_matrices | rot_matrices |
+| 18 | tq_codebook | tq_codebook |
+| 19 | wo | wo |
+| 20 | post_rms_weight | post_rms_weight |
+| 21 | w_gate | w_gate |
+| 22 | w_up | w_up |
+| 23 | w_down | w_down |
+| 24 | final_norm_weight | final_norm_weight |
+| 25 | lm_head_weight | lm_head_weight |
+| 26 | out（logits） | out（logits） |
+
+两路差异：① `seq_lens` prefill 在 #2、decode 在 #8；② prefill rope 是静态 `[MAX_SEQ=4096, head_dim]`（runner 用 `tq_prefill_rope_cos/sin`），decode rope 是动态 `[max_seq, head_dim]`（runner 用 `rope_cos/sin`）；③ `block_table/slot_mapping` 在 prefill 排在 rope 之后、decode 排在 rope 之前。FP 路径另多 `chunk_lens/chunk_offsets`（prefill）与 `embed_weight/sampled_ids_in/sampled_ids_out/next_hidden`（decode），TQ 全部砍掉。
+
+TQ 还会额外上传 4 个静态张量 `rot_matrices / tq_codebook / tq_prefill_rope_cos / tq_prefill_rope_sin`。
 
 - **decode 输入缓冲**：TQ decode 第一参是 hidden_states，runner 专门分配了 `decode_hidden_buffer`；token_ids 缓冲保留但 TQ 不用（保持静态上传路径与 FP 一致）。
 
@@ -379,6 +452,18 @@ out_bf16 = assemble(out_bf16, cast(dec_unrot, BF16), [0, 0])
 - `rot_matrices`：host 端 `[num_layers*head_dim, head_dim]` BF16；kernel 内 `rot_slice = pl.slice(rot_matrices, [HEAD_DIM, HEAD_DIM], [layer_idx*HEAD_DIM, 0])` 按层切。**旋转矩阵是 kernel 输入，kernel 内不再独立生成**，所以 host 与 kernel 天然共用同一份（见坑 4）。
 - `tq_codebook`：host 端 `[1, 16]` FP32（`solve_lloyd_max` 的 centroid）；kernel 内先 `col_expand_mul` 成 `[CMP_CHUNK, 16]` 再 gather。
 
+### 4.3 实现与论文的差异
+
+第二章按论文原貌讲原理；本仓库的落地实现做了以下简化/取舍（均为有意的工程选择，非缺陷）：
+
+**① 码本分布：高斯近似代替 Beta。** 论文 Lemma 1 的严格分布是球面坐标的 Beta `f_X ∝ (1−x²)^{(d−3)/2}`；`solve_lloyd_max` 直接用 `N(0,1/d)` 高斯求码本。d=128 足够大，Beta≈Gauss，两者数值几乎重合（论文亦在"中等高维 f_X 近似高斯"下给出闭式 centroid）。
+
+**② 无 QJL：K/V 统一纯 PolarQuant（4-bit）。** 论文为保内积无偏用 `Q_prod` = PolarQuant(b−1) + QJL(1bit)；实现 K/V 都用纯 PolarQuant 4-bit，接受其内积 bias。权衡：4-bit 下 PolarQuant 的 MSE distortion ≈ 0.009（见 2.5），内积 bias 足够小；而 QJL 的 (π/2) 方差会被 softmax 直接放大成 attention 噪声，得不偿失。（`qwen3_14b_decode_tq_draft.py` 顶层签名里残留的 "QJL" 注释是早期实验痕迹，实际无 QJL 张量传入。）
+
+**③ 固定 4-bit，无 outlier / 非整数 bit。** 论文支持 3.5/2.5 bit 的 mixed-precision（outlier 通道给更高 bit）；实现固定 4-bit 均匀，未做通道差异化。`KvQuantConfig` 的 `key_bits / value_bits / protected_layers / protected_bits / residual_window` 均为预留字段，当前无代码引用（见 4.1.1）。
+
+**④ Q 不旋转（attention 落地的等价化简）。** 论文是通用 VQ，不涉及 attention；实现里 dequant 已含 `R^T`（逆旋转，K/V 回到原空间），故 Q 只走 RoPE、不乘 `R`，attention 输出 ctx 自然在原空间 —— 即"旋转只作用于被量化的 K/V，Q 不参与"。
+
 ---
 
 ## 五、当前端到端 TurboQuant 流程
@@ -388,7 +473,12 @@ out_bf16 = assemble(out_bf16, cast(dec_unrot, BF16), [0, 0])
 - **NPU**：`examples/model/qwen3_14b/npu_generate.py --tq`（`--tq` → `tq_mode=True` → `KvQuantConfig(enabled=True)`）。
 - **serving CLI**：`pypto-serving --model <dir> --tq ...`（`cli/main.py` 把 `--tq` 翻成 `KvQuantConfig(enabled=True)` 注入 `RuntimeConfig`）。
 
-`tq_mode` 一路传到 executor（`NpuExecutor(tq_mode=...)`），决定编译 TQ kernel 还是 FP kernel、`supports_device_*` 取值、以及是否分配压缩缓存。
+`args.tq_mode` 经**两条独立路径**下发，必须同步为真，否则会出现「FP cache 配 TQ kernel」的错配：
+
+- **`RuntimeConfig.kv_quant_config = KvQuantConfig(enabled=True)`**（`cli/main.py`）→ runner 据此在 `init_kv_cache` 分配量化 cache（4 个 `quant_*` / `*_scales` 池）；
+- **`executor_kwargs["tq_mode"] = True`** → `NpuExecutor(tq_mode=True)` 据此走 `_compile_tq_kernels` 编译 TQ kernel、并令 `supports_device_*=False`（host 采样）。
+
+`examples/model/qwen3_14b/npu_generate.py` 同样两路（`tq_mode=args.tq_mode` 传 executor、`kv_quant_config=KvQuantConfig(enabled=True) if args.tq_mode else None` 传 RuntimeConfig）。
 
 ### 5.2 端到端调用链
 
