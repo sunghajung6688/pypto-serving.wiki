@@ -15,5 +15,5 @@ PTO2_OP_EXECUTE_TIMEOUT_US=50000000 PTO2_STREAM_SYNC_TIMEOUT_MS=55000 PTO2_RING_
 VLLM_LOGGING_LEVEL=DEBUG vllm bench serve   --backend vllm   --base-url http://localhost:8004   --endpoint /v1/completions   --dataset-name random   --model glm47   --tokenizer /workspace/models/GLM-4.7/   --seed 12345   --random-input-len 2048   --random-output-len 2048   --num-prompts 16
 RT_VISIBLE_DEVICES=7 vllm serve /home/h00887392/Qwen3-14B/ --served-model-name qwen3 --trust-remote-code --tensor-parallel-size 1 --max-model-len 4096 --max-num-batched-tokens 4096 --port 8113 --block-size 128 --gpu-memory-utilization 0.9 --no-enable-prefix-caching --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/home/h00887392/vllm_profile", "torch_profiler_with_stack": false}'
 
-sk-Wk8I6Hsz7QXpQAOREIqntw
+sk-Wk8I6Hsz7QXpQAOREIqntw 
 sk-F6btLM9KgQK_W2VqQcERog
